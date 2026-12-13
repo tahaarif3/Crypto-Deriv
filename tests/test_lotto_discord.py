@@ -13,7 +13,7 @@ from aiohttp.test_utils import TestServer
 
 from bot import ScannerBot
 from config import Config, Strategy
-from scanner import Book, Market, Snapshot, Spot
+from market import Book, Market, Snapshot, Spot
 
 NOW = datetime(2026, 11, 28, 18, 14, 0, tzinfo=UTC)
 
@@ -43,7 +43,7 @@ class LottoDiscordTests(unittest.IsolatedAsyncioTestCase):
         self.channel = Mock()
         self.channel.send = AsyncMock(return_value=SimpleNamespace(id=314))
         self.bot.get_partial_messageable = Mock(return_value=self.channel)
-        clock = patch("lotto_discord.datetime", wraps=datetime)
+        clock = patch("strategies.lotto.datetime", wraps=datetime)
         clock.start().now.return_value = NOW
         self.addCleanup(clock.stop)
 

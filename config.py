@@ -111,6 +111,7 @@ class Config:
     database_path: str
     strategy: Strategy
     lotto_channel_id: int | None = None
+    data_channel_id: int | None = None
 
 
 def _discord_id(name: str) -> int:
@@ -120,17 +121,16 @@ def _discord_id(name: str) -> int:
     return int(value)
 
 
-def _lotto_destination(fade_channel_id: int) -> int | None:
-    name = "DISCORD_LOTTO_CHANNEL_ID"
+def _optional_channel(name: str, *reserved: int | None) -> int | None:
     if not os.getenv(name, "").strip():
         return None
     try:
         channel_id = _discord_id(name)
     except ValueError as error:
-        logging.getLogger(__name__).warning("Lotto alerts disabled. %s", error)
+        logging.getLogger(__name__).warning("Channel disabled. %s", error)
         return None
-    if channel_id == fade_channel_id:
-        logging.getLogger(__name__).warning("Lotto alerts disabled. Give lotto its own Discord channel.")
+    if channel_id in reserved:
+        logging.getLogger(__name__).warning("%s disabled. Use a separate Discord channel.", name)
         return None
     return channel_id
 
@@ -184,6 +184,7 @@ def load_config(env_file: str | Path = ".env") -> Config:
     if old_band and "max_remaining_seconds" in settings:
         settings["max_remaining_seconds"] = min(810, settings["max_remaining_seconds"])
     fade_channel_id = _discord_id("DISCORD_ALERT_CHANNEL_ID")
+    lotto_channel_id = _optional_channel("DISCORD_LOTTO_CHANNEL_ID", fade_channel_id)
     return Config(
         token=token,
         channel_id=fade_channel_id,
@@ -192,5 +193,6 @@ def load_config(env_file: str | Path = ".env") -> Config:
         gold=bool(_parse("ROBINHOOD_GOLD_ENABLED", os.getenv("ROBINHOOD_GOLD_ENABLED", "false"), False)),
         database_path=database_path,
         strategy=Strategy(**settings),
-        lotto_channel_id=_lotto_destination(fade_channel_id),
+        lotto_channel_id=lotto_channel_id,
+        data_channel_id=_optional_channel("DISCORD_DATA_CHANNEL_ID", fade_channel_id, lotto_channel_id),
     )

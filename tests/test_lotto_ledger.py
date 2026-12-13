@@ -5,7 +5,7 @@ from decimal import Decimal as D
 from pathlib import Path
 
 from database import Database
-from fee_engine import LOTTO_MAX_RISK_USD, lotto_plan, order_fee
+from fees import LOTTO_MAX_RISK_USD, lotto_plan, order_fee
 
 
 class LottoEconomicsTests(unittest.TestCase):

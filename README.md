@@ -41,11 +41,31 @@ Edit `.env` and fill in `DISCORD_BOT_TOKEN`, `DISCORD_ALERT_CHANNEL_ID`, and `DI
 
 To enable lotto alerts, create a second text channel, grant the bot **View Channel**, **Send Messages**, and **Embed Links**, and copy its ID to `DISCORD_LOTTO_CHANNEL_ID` in the same environment file. Restart the bot after changing a destination. A blank or invalid lotto ID, or one matching the fade channel, disables lotto delivery.
 
+For [15-minute CSV exports](#15-minute-csv-exports), set `DISCORD_DATA_CHANNEL_ID` to a separate text channel where the bot can **View Channel**, **Send Messages**, and **Attach Files**.
+
 ```bash
 .venv/bin/python bot.py
 ```
 
 On Windows, run `.\.venv\Scripts\python.exe bot.py`. After command sync, open `/status` in Discord and then `/scan`. `/scan` gives a decision and reasons even when no alert qualifies. A fresh installation starts with an empty journal. Press Ctrl+C to stop the foreground process.
+
+## 15-minute CSV exports
+
+Create a channel such as `#15min-data`, copy its numeric ID into `DISCORD_DATA_CHANNEL_ID` in `.env`, restart the bot, and check **15-minute CSV exports** in `/status`. Grant **View Channel**, **Send Messages**, and **Attach Files** there. A blank or invalid ID or one matching either alert channel disables recording and uploads. The recorder runs independently of the alert switches.
+
+After each UTC quarter-hour the bot posts a price summary with a two-row CSV, one row each for BTC and ETH. For example, `BTC-ETH_2026-12-13_1400-1415_UTC.csv` covers 14:00 up to but excluding 14:15 UTC. The CSV includes the window times, coin, start and end prices in USD, dollar change, percentage change and direction. Direction is **Up**, **Down** or **Flat** based on the unrounded price difference.
+
+Prices come from the Coinbase BTC-USD and ETH-USD ticker streams. These are spot movements and can differ from official contract settlement. The bot uses the first trade observed in the opening 15 seconds and the last trade in the closing 15 seconds, by exchange timestamp. A trade exactly at 14:15 belongs to the next window. Delivery waits 15 seconds after the close for late ticks. If either boundary is missing, the missing price, change and direction show `N/A`. This can happen on a mid-window start or a feed outage.
+
+SQLite keeps the boundary prices and Discord delivery IDs across restarts. The bot retries failed uploads after 60 seconds. It records no tick-by-tick archive and does not backfill downtime. The first partial window may have missing prices.
+
+## Adding a strategy
+
+The six shared modules are [bot.py](bot.py) for startup and Discord commands, [market.py](market.py) for feeds and recording, [config.py](config.py) for settings, [database.py](database.py) for persistence, [fees.py](fees.py) for pricing and sizing, and [alerts.py](alerts.py) for Discord delivery.
+
+1. Add one file under `strategies/`. [lotto.py](strategies/lotto.py) shows a strategy that evaluates the latest snapshot. [fade.py](strategies/fade.py) also tracks changes between polls.
+2. Give its delivery object a unique `name`, a synchronous `on_poll(snapshot, now)` method, and a `workers()` method returning background coroutines. Keep polling free of I/O. Handle slow work like Discord sends in workers.
+3. Instantiate it in `ScannerBot.__init__` and add it to `self.strategies`. Configure its channel, cooldowns and any commands it needs. All strategies share one set of feeds. Add fixture tests under `tests/`.
 
 ## Move an existing bot to another Windows PC
 
@@ -93,7 +113,7 @@ On Windows, run `.\.venv\Scripts\python.exe bot.py`. After command sync, open `/
 | --- | --- |
 | `/scan` | Current BTC and ETH markets, quotes, depth, and the qualifying **fade** setup or rejection reasons. |
 | `/lotto` | Private preview in the lotto channel. Shows which breakout gates pass or why each coin is waiting. |
-| `/status` | Feed and bot health plus alert settings. |
+| `/status` | Feed and bot health, alert settings and CSV delivery status. |
 | `/log` | Record an actual or paper fill. Supply the coin, side, full-contract quantity, and entry price in cents. Add a sale price or settlement outcome to log an already completed position. |
 | `/history` | Recent trades and their IDs, including open and partially closed positions. Set `limit` to change the row count. |
 | `/pnl` | Validation progress toward 100 completed trades and results under the recorded, standard, and Gold fee tiers. |

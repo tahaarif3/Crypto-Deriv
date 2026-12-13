@@ -1,4 +1,4 @@
-"""Public Kalshi and Coinbase feeds and the BTC/ETH divergence rules."""
+"""Public Kalshi and Coinbase feeds and shared market snapshots."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import math
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote
@@ -19,7 +19,7 @@ import aiohttp
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-from config import Strategy
+from database import Database
 
 log = logging.getLogger(__name__)
 COINS = ("BTC", "ETH")
@@ -29,6 +29,7 @@ POLL_SECONDS = 2.5
 MAX_BOOK_AGE_SECONDS = 8
 MAX_SPOT_AGE_SECONDS = 15
 SAMPLE_SECONDS = 5
+WINDOW_SECONDS = 900
 COINBASE_URL = "wss://ws-feed.exchange.coinbase.com"
 ET = ZoneInfo("America/New_York")
 ZERO = Decimal(0)
@@ -168,252 +169,100 @@ class Spot:
 
 
 @dataclass(frozen=True)
-class Arm:
-    coin: str
-    ticker: str
-    anchor_ticker: str
-    side: str
-    time: datetime
-    close_time: datetime
-    price_cents: Decimal
-    gap_cents: Decimal
-    spot_price: Decimal
-    target_delta: Decimal
-    anchor_delta: Decimal
-
-
-@dataclass(frozen=True)
 class Snapshot:
     markets: Mapping[str, Market]
     spots: Mapping[str, Spot]
     errors: Mapping[str, str]
     polled_at: datetime | None
-    arms: Mapping[tuple[str, str], Arm] = field(default_factory=dict)
     samples: Mapping[str, tuple[Spot, ...]] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class Signal:
-    target: Market
-    anchor: Market
-    side: str
-    entry_cents: Decimal
-    gap_cents: Decimal
-    arm: Arm
-    samples: tuple[Spot, ...]
-    bid_depth: Decimal
-    valid_until: datetime
-
-
-@dataclass(frozen=True)
-class Evaluation:
-    signal: Signal | None
-    reasons: tuple[str, ...]
-    coherent: bool = True
 
 
 def distance_pct(market: Market, spot: Spot) -> Decimal:
     return (spot.price - market.strike) / market.strike * HUNDRED
 
 
-def _fresh(stamp: datetime, now: datetime, maximum_age: int) -> bool:
+def fresh(stamp: datetime, now: datetime, maximum_age: int) -> bool:
     return -2 <= (now - stamp).total_seconds() <= maximum_age
 
 
-def _bucket(time: datetime) -> int:
+def bucket(time: datetime) -> int:
     return int(time.timestamp()) // SAMPLE_SECONDS
 
 
-def _passive(market: Market, side: str) -> Decimal:
-    bid = market.book.bid(side)
-    spread = market.book.spread
-    assert bid is not None and spread is not None
-    return bid + 1 if 2 <= spread <= 3 else bid
-
-
-def _feed_issues(snapshot: Snapshot, now: datetime) -> list[str]:
-    issues = list(snapshot.errors.values())
-    if snapshot.polled_at is None or not _fresh(snapshot.polled_at, now, MAX_BOOK_AGE_SECONDS):
-        issues.append("Waiting for fresh Kalshi books.")
-    for coin in COINS:
-        market, spot = snapshot.markets.get(coin), snapshot.spots.get(coin)
-        if market is None:
-            if coin not in snapshot.errors:
-                issues.append(f"Waiting for an active {coin} market.")
-        elif not market.open_time <= now < market.close_time:
-            issues.append(f"{coin} contract is outside its trading hours.")
-        elif market.book.spread is None or market.book.spread <= 0:
-            issues.append(f"{coin} has an empty side, locked or crossed book.")
-        if spot is None or not _fresh(spot.time, now, MAX_SPOT_AGE_SECONDS):
-            issues.append(f"Waiting for a fresh {coin} Coinbase tick.")
-    if not issues:
-        btc, eth = (snapshot.markets[coin] for coin in COINS)
-        if (btc.open_time, btc.close_time) != (eth.open_time, eth.close_time):
-            issues.append("BTC and ETH belong to different contract windows.")
-    return issues
-
-
-def _volume_issues(snapshot: Snapshot, settings: Strategy) -> list[str]:
-    issues = []
-    for coin, minimum in (("BTC", settings.min_btc_volume), ("ETH", settings.min_eth_volume)):
-        volume = snapshot.markets[coin].volume
-        if volume < minimum:
-            issues.append(f"{coin} volume {volume:g} is below {minimum:,}.")
-    return issues
-
-
-def _macro(snapshot: Snapshot, settings: Strategy) -> bool:
-    deltas = [distance_pct(snapshot.markets[c], snapshot.spots[c]) for c in COINS]
-    return min(deltas) > settings.macro_breakout_pct or max(deltas) < -settings.macro_breakout_pct
-
-
-def _eligible_arm(arm: Arm, settings: Strategy) -> bool:
-    extension = settings.eth_overextended_pct if arm.coin == "ETH" else settings.btc_overextended_pct
-    anchor_bid = arm.price_cents + arm.gap_cents
-    return (abs(arm.target_delta) >= extension and abs(arm.anchor_delta) <= settings.anchor_max_pct
-            and settings.arm_min_cents <= arm.price_cents <= settings.arm_max_cents
-            and arm.gap_cents >= settings.min_divergence_cents
-            and settings.anchor_min_cents <= anchor_bid <= settings.anchor_max_cents)
-
-
-def _still_otm(side: str, price: Decimal, strike: Decimal) -> bool:
-    return price > strike if side == "Down" else price < strike
-
-
-def advance_arms(snapshot: Snapshot, settings: Strategy, now: datetime) -> dict[tuple[str, str], Arm]:
-    """Apply one observed REST round. Each arm is evidence from its own ticker pair."""
-    if _feed_issues(snapshot, now) or _volume_issues(snapshot, settings) or _macro(snapshot, settings):
-        return {}
-    result = {}
-    for coin, other in (("ETH", "BTC"), ("BTC", "ETH")):
-        target, anchor = snapshot.markets[coin], snapshot.markets[other]
-        spot = snapshot.spots[coin]
-        target_delta = distance_pct(target, spot)
-        anchor_delta = distance_pct(anchor, snapshot.spots[other])
-        if target_delta == 0 or abs(anchor_delta) > settings.anchor_max_pct:
-            continue
-        if (target.close_time - now).total_seconds() < max(240, settings.min_remaining_seconds):
-            continue
-        side = "Down" if target_delta > 0 else "Up"
-        key = (target.ticker, side)
-        old = snapshot.arms.get(key)
-        if (old and old.anchor_ticker == anchor.ticker and old.close_time == target.close_time
-                and _eligible_arm(old, settings)):
-            result[key] = old
-        # A cheap quote observes the divergence. The tighter spread applies at entry.
-        if target.book.spread > 3:
-            continue
-        observed = _passive(target, side)
-        gap = anchor.book.bid(side) - observed
-        candidate = Arm(coin, target.ticker, anchor.ticker, side, now, target.close_time, observed, gap,
-                        spot.price, target_delta, anchor_delta)
-        if _eligible_arm(candidate, settings) and (key not in result or abs(target_delta) > abs(old.target_delta)):
-            result[key] = candidate
-    return result
-
-
-def theta_rejection(remaining: float, entry: Decimal, settings: Strategy) -> str | None:
-    """Hard clock/price limits use continuous seconds and the intended passive price."""
-    if remaining < 240:
-        return "All entries are disabled under 4:00 remaining."
-    if remaining < settings.min_remaining_seconds or remaining > min(810, settings.max_remaining_seconds):
-        return "Outside the configured entry window (first 90 seconds excluded)."
-    if remaining < 390 and entry < 35:
-        return "Under 6:30, the out-of-the-money entry must be at least 35¢."
-    if 390 <= remaining <= 600 and entry < 35:
-        return "From 6:30 through 10:00 remaining, entry must be at least 35¢."
-    return None
-
-
 def completed_samples(snapshot: Snapshot, coin: str, now: datetime, count: int = 3) -> tuple[Spot, ...]:
-    current = _bucket(now)
+    current = bucket(now)
     # Final available exchange trade of each completed five-second UTC interval.
-    by_bucket = {_bucket(t.time): t for t in snapshot.samples.get(coin, ())}
+    by_bucket = {bucket(t.time): t for t in snapshot.samples.get(coin, ())}
     bins = range(current - count, current)
     if not all(index in by_bucket for index in bins):
         return ()
     return tuple(by_bucket[index] for index in bins)
 
 
-def _weak(side: str, delta: Decimal, tolerance: Decimal) -> bool:
-    return -tolerance <= delta < 0 if side == "Down" else 0 < delta <= tolerance
+class MarketRecorder:
+    """Track the opening and closing Coinbase trades for each UTC quarter-hour."""
 
+    def __init__(self, db: Database):
+        self.db = db
+        self.pending: dict[tuple[int, str], tuple[Spot | None, Spot | None]] = {}
+        self.current_window: int | None = None
+        self.ready_before = 0
+        self.ready = asyncio.Event()
+        self.stopping = asyncio.Event()
+        self.write_error = ""
+        self.upload_status = "Waiting for a completed window"
 
-def _trigger(snapshot: Snapshot, arm: Arm, target: Market, anchor: Market, settings: Strategy,
-             now: datetime) -> Evaluation:
-    side = arm.side
-    prefix = f"{target.coin} {side} armed at {arm.price_cents:g}¢"
-    entry = _passive(target, side)
-    remaining = (target.close_time - now).total_seconds()
-    why = theta_rejection(remaining, entry, settings)
-    if why:
-        return Evaluation(None, (f"{prefix}. {why}",))
-    if arm.time >= snapshot.polled_at or not settings.entry_min_cents <= entry <= settings.entry_max_cents:
-        zone = f"{settings.entry_min_cents}–{settings.entry_max_cents}¢"
-        return Evaluation(None, (f"{prefix}. Waiting for a later {zone} passive entry (now {entry:g}¢).",))
-    if target.book.spread > min(2, settings.max_spread_cents):
-        return Evaluation(None, (f"{prefix}. {target.coin} spread {target.book.spread:g}¢ is too wide.",))
-    spot = snapshot.spots[target.coin]
-    closer = abs(spot.price - target.strike) < abs(arm.spot_price - target.strike)
-    if not _still_otm(side, spot.price, target.strike) or not closer:
-        return Evaluation(None, (f"{prefix}. Waiting for spot to retrace toward strike while still OTM.",))
-    anchor_bid = anchor.book.bid(side)
-    if not settings.anchor_min_cents <= anchor_bid <= settings.anchor_max_cents:
-        return Evaluation(None, (f"{prefix}. {anchor.coin} {side} bid is outside its reference band.",))
-    if not _weak(side, distance_pct(anchor, snapshot.spots[anchor.coin]), settings.anchor_max_pct):
-        return Evaluation(None, (f"{prefix}. Waiting for {anchor.coin} on the confirming side of its strike.",))
-    samples = completed_samples(snapshot, target.coin, now)
-    anchors = completed_samples(snapshot, anchor.coin, now)
-    if (len(samples) != 3 or len(anchors) != 3 or samples[-1].time <= arm.time
-            or min(samples[0].time, anchors[0].time) < target.open_time):
-        return Evaluation(None, (f"{prefix}. Waiting for three consecutive closed 5s samples and a post-arm move.",))
-    if not all(_weak(side, distance_pct(anchor, tick), settings.anchor_max_pct) for tick in anchors):
-        return Evaluation(None, (f"{prefix}. {anchor.coin} did not confirm across all three 5s samples.",))
-    first, second, third = (s.price for s in samples)
-    falling = first > second > third and spot.price <= third
-    rising = first < second < third and spot.price >= third
-    if not (falling if side == "Down" else rising):
-        return Evaluation(None, (f"{prefix}. Waiting for two consecutive 5s moves toward strike.",))
-    depth = target.book.no_depth if side == "Down" else target.book.yes_depth
-    gap = anchor_bid - entry
-    next_bar = datetime.fromtimestamp((_bucket(now) + 1) * SAMPLE_SECONDS, UTC)
-    expires = min(next_bar, snapshot.polled_at + timedelta(seconds=MAX_BOOK_AGE_SECONDS),
-                  *(tick.time + timedelta(seconds=MAX_SPOT_AGE_SECONDS) for tick in snapshot.spots.values()),
-                  target.close_time - timedelta(seconds=max(240, settings.min_remaining_seconds)))
-    signal = Signal(target, anchor, side, entry, gap, arm, samples, depth, expires)
-    retrace = f"{arm.price_cents:g}¢ to {entry:g}¢"
-    return Evaluation(signal, (f"{target.coin} {side} retraced from {retrace} with two confirmed 5s moves.",))
+    def tick(self, coin: str, tick: Spot):
+        # Use exchange time, even if a final trade arrives after the quarter-hour.
+        stamp = tick.time.timestamp()
+        window = int(stamp) // WINDOW_SECONDS * WINDOW_SECONDS
+        offset = stamp - window
+        key = (window, coin)
+        first, last = self.pending.get(key, (None, None))
+        if offset < MAX_SPOT_AGE_SECONDS and (first is None or tick.time < first.time):
+            self.pending[key] = (tick, last)
+        elif offset >= WINDOW_SECONDS - MAX_SPOT_AGE_SECONDS and (last is None or tick.time >= last.time):
+            self.pending[key] = (first, tick)
 
+    async def flush(self, now: datetime):
+        stamp = int(now.timestamp())
+        window = stamp // WINDOW_SECONDS * WINDOW_SECONDS
+        if self.current_window != window:
+            # Even a complete feed outage produces a report with unavailable prices.
+            for coin in COINS:
+                self.pending.setdefault((window, coin), (None, None))
+            self.current_window = window
+        if self.pending:
+            batch = self.pending.copy()
+            await self.db.save_window_prices([
+                (start, coin,
+                 first.time.timestamp() if first else None, str(first.price) if first else None,
+                 last.time.timestamp() if last else None, str(last.price) if last else None)
+                for (start, coin), (first, last) in batch.items()
+            ])
+            # A newer tick may have arrived during the commit.
+            for key, saved in batch.items():
+                if self.pending[key] == saved:
+                    del self.pending[key]
+        # Wait until any final tick for the previous window would be stale.
+        cutoff = (stamp - MAX_SPOT_AGE_SECONDS) // WINDOW_SECONDS * WINDOW_SECONDS
+        if cutoff > self.ready_before:
+            self.ready_before = cutoff
+            self.ready.set()
 
-def evaluate(snapshot: Snapshot, settings: Strategy, now: datetime | None = None) -> Evaluation:
-    """Read-only decision against the published arm and current feeds."""
-    now = now or _now()
-    issues = _feed_issues(snapshot, now)
-    if issues:
-        return Evaluation(None, tuple(issues), coherent=False)
-    issues = _volume_issues(snapshot, settings)
-    if issues:
-        return Evaluation(None, tuple(issues))
-    if _macro(snapshot, settings):
-        return Evaluation(None, ("Synchronized BTC/ETH move beyond the macro threshold.",))
-    reasons = []
-    for coin, other in (("ETH", "BTC"), ("BTC", "ETH")):
-        target, anchor = snapshot.markets[coin], snapshot.markets[other]
-        delta = distance_pct(target, snapshot.spots[coin])
-        side = "Down" if delta > 0 else "Up"
-        arm = snapshot.arms.get((target.ticker, side))
-        if (arm and arm.coin == coin and arm.side == side and arm.ticker == target.ticker
-                and arm.close_time == target.close_time and arm.anchor_ticker == anchor.ticker
-                and target.open_time <= arm.time <= now and _eligible_arm(arm, settings)):
-            decision = _trigger(snapshot, arm, target, anchor, settings, now)
-            if decision.signal:
-                return decision
-            reasons.extend(decision.reasons)
-        else:
-            remaining = (target.close_time - now).total_seconds()
-            clock = theta_rejection(remaining, _passive(target, side), settings)
-            reasons.append(clock or f"{coin} waiting for a prior cheap divergence in this window.")
-    return Evaluation(None, tuple(dict.fromkeys(reasons)))
+    async def run(self):
+        while not self.stopping.is_set():
+            try:
+                await self.flush(_now())
+                self.write_error = ""
+            except Exception as exc:
+                self.write_error = f"CSV write failed ({type(exc).__name__}), retrying"
+                log.exception(self.write_error)
+            try:
+                await asyncio.wait_for(self.stopping.wait(), timeout=1)
+            except TimeoutError:
+                pass
+        await self.flush(_now())
 
 
 @dataclass
@@ -439,14 +288,15 @@ def _retry_after(value: str | None) -> float:
 class MarketScanner:
     """A single writer publishes matched REST rounds; Discord consumes the latest round."""
 
-    def __init__(self, base_url: str, settings: Callable[[], Strategy] = Strategy):
+    def __init__(self, base_url: str, *, on_tick=None, on_reset=None, recorder: MarketRecorder | None = None):
         self.base_url = base_url.rstrip("/")
-        self._settings = settings
+        self.on_tick = on_tick
+        self.on_reset = on_reset
+        self.recorder = recorder
         self._markets: dict[str, Market] = {}
         self._spots: dict[str, Spot] = {}
         # Keep four completed 5s bars plus the in-progress bar.
         self._samples: dict[str, deque[Spot]] = {coin: deque(maxlen=5) for coin in COINS}
-        self._arms: dict[tuple[str, str], Arm] = {}
         self._errors: dict[str, str] = {}
         self._polled_at: datetime | None = None
         self._retry = {coin: _Retry() for coin in COINS}
@@ -454,33 +304,29 @@ class MarketScanner:
 
     def snapshot(self) -> Snapshot:
         samples = {coin: tuple(ticks) for coin, ticks in self._samples.items()}
-        return Snapshot(dict(self._markets), dict(self._spots), dict(self._errors), self._polled_at,
-                        dict(self._arms), samples)
+        return Snapshot(dict(self._markets), dict(self._spots), dict(self._errors), self._polled_at, samples)
+
+    def _reset(self):
+        if self.on_reset:
+            self.on_reset()
 
     def _record_tick(self, coin: str, tick: Spot, now: datetime) -> bool:
         previous = self._spots.get(coin)
-        if tick.price <= 0 or not _fresh(tick.time, now, MAX_SPOT_AGE_SECONDS):
+        if tick.price <= 0 or not fresh(tick.time, now, MAX_SPOT_AGE_SECONDS):
             return False
+        if self.recorder:
+            self.recorder.tick(coin, tick)
         if previous and tick.time < previous.time:
             return False
         if previous and (tick.time - previous.time).total_seconds() > MAX_SPOT_AGE_SECONDS:
-            self._arms.clear()
+            self._reset()
             self._samples[coin].clear()
         market = self._markets.get(coin)
-        if self._arms and market:
-            delta = distance_pct(market, tick)
-            tolerance = self._settings().anchor_max_pct
-            for key, arm in tuple(self._arms.items()):
-                if arm.coin == coin:
-                    invalid = not _still_otm(arm.side, tick.price, market.strike)
-                else:
-                    was_confirming = previous and _weak(arm.side, distance_pct(market, previous), tolerance)
-                    invalid = abs(delta) > tolerance or (was_confirming and not _weak(arm.side, delta, tolerance))
-                if invalid:
-                    del self._arms[key]
+        if self.on_tick and market:
+            self.on_tick(market, previous, tick)
         self._spots[coin] = tick
         samples = self._samples[coin]
-        if samples and _bucket(samples[-1].time) == _bucket(tick.time):
+        if samples and bucket(samples[-1].time) == bucket(tick.time):
             samples[-1] = tick
         else:
             samples.append(tick)
@@ -543,27 +389,26 @@ class MarketScanner:
             self._errors.pop(coin, None)
         return market
 
-    async def _poll(self, session: aiohttp.ClientSession, on_poll: Callable[[], None] | None = None) -> None:
+    async def _poll(self, session: aiohttp.ClientSession, on_poll: Callable[[Snapshot, datetime], None] | None = None) -> None:
         previous_window = None
         loop = asyncio.get_running_loop()
         while True:
             start, timestamp = loop.time(), _now()
-            window = int(timestamp.timestamp()) // 900
+            window = int(timestamp.timestamp()) // WINDOW_SECONDS
             rollover = window != previous_window
             markets = await asyncio.gather(*(self._poll_coin(session, coin, rollover) for coin in COINS))
-            if self._polled_at and not _fresh(self._polled_at, timestamp, MAX_BOOK_AGE_SECONDS):
-                self._arms.clear()
+            if self._polled_at and not fresh(self._polled_at, timestamp, MAX_BOOK_AGE_SECONDS):
+                self._reset()
             self._markets = {market.coin: market for market in markets if market is not None}
             self._polled_at = timestamp
-            self._arms = advance_arms(self.snapshot(), self._settings(), _now())
             self._updated.set()
             if on_poll is not None:
                 try:
-                    on_poll()
+                    on_poll(self.snapshot(), _now())
                 except Exception:
                     log.exception("Poll notification failed")
             previous_window = window
-            next_quarter = (window + 1) * 900 - _now().timestamp()
+            next_quarter = (window + 1) * WINDOW_SECONDS - _now().timestamp()
             await asyncio.sleep(max(0, min(start + POLL_SECONDS - loop.time(), next_quarter)))
 
     async def _coinbase(self) -> None:
@@ -597,7 +442,7 @@ class MarketScanner:
                             delay = 1
             except (WebSocketException, OSError, TimeoutError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 self._spots.clear()
-                self._arms.clear()
+                self._reset()
                 for samples in self._samples.values():
                     samples.clear()
                 detail = str(exc) or type(exc).__name__
@@ -616,7 +461,7 @@ class MarketScanner:
                 log.exception("Snapshot consumer failed")
 
     async def run(self, on_snapshot: Callable[[Snapshot], Awaitable[None]], *,
-                  on_poll: Callable[[], None] | None = None) -> None:
+                  on_poll: Callable[[Snapshot, datetime], None] | None = None) -> None:
         """Publish each round, then call a synchronous wakeup hook. Cancel to close feeds."""
         timeout = aiohttp.ClientTimeout(total=6)
         async with (

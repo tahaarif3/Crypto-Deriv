@@ -8,9 +8,20 @@ from pathlib import Path
 
 import aiosqlite
 
-from fee_engine import CENT, ZERO, fill_price, full_contracts, order_fee
+from fees import CENT, ZERO, fill_price, full_contracts, order_fee
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS market_prices (
+    window_start INTEGER NOT NULL,
+    coin TEXT NOT NULL,
+    first_at REAL,
+    start_usd TEXT,
+    last_at REAL,
+    end_usd TEXT,
+    message_id INTEGER,
+    PRIMARY KEY(window_start, coin)
+);
+CREATE INDEX IF NOT EXISTS unsent_prices ON market_prices(window_start) WHERE message_id IS NULL;
 CREATE TABLE IF NOT EXISTS settings (
     name TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -211,6 +222,38 @@ class Database:
     async def _one(conn, sql, params=()):
         async with conn.execute(sql, params) as cursor:
             return await cursor.fetchone()
+
+    async def save_window_prices(self, rows) -> None:
+        """Keep the earliest open and latest close through reconnects and restarts."""
+        async with self._transaction(write=True) as conn:
+            await conn.executemany(
+                """
+                INSERT INTO market_prices(window_start,coin,first_at,start_usd,last_at,end_usd)
+                VALUES(?,?,?,?,?,?)
+                ON CONFLICT(window_start,coin) DO UPDATE SET
+                    first_at=CASE WHEN first_at IS NULL OR excluded.first_at<first_at
+                                  THEN excluded.first_at ELSE first_at END,
+                    start_usd=CASE WHEN first_at IS NULL OR excluded.first_at<first_at
+                                   THEN excluded.start_usd ELSE start_usd END,
+                    last_at=CASE WHEN last_at IS NULL OR excluded.last_at>=last_at
+                                 THEN excluded.last_at ELSE last_at END,
+                    end_usd=CASE WHEN last_at IS NULL OR excluded.last_at>=last_at
+                                 THEN excluded.end_usd ELSE end_usd END
+                WHERE message_id IS NULL
+                """, rows,
+            )
+
+    async def next_price_window(self, before: int) -> list:
+        async with self._transaction() as conn:
+            return await conn.execute_fetchall(
+                """SELECT window_start,coin,start_usd,end_usd FROM market_prices
+                   WHERE window_start=(SELECT MIN(window_start) FROM market_prices
+                                       WHERE message_id IS NULL AND window_start<?)""", (before,),
+            )
+
+    async def confirm_price_window(self, window: int, message_id: int) -> None:
+        async with self._transaction(write=True) as conn:
+            await conn.execute("UPDATE market_prices SET message_id=? WHERE window_start=?", (message_id, window))
 
     async def get_config(self) -> dict[str, str]:
         async with self._transaction() as conn:

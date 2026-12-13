@@ -11,18 +11,15 @@ from aiohttp import web
 from websockets.asyncio.server import serve
 
 from config import Strategy
-from scanner import (
+from market import (
     Book,
     Market,
     MarketScanner,
-    Snapshot,
     Spot,
     active_market,
-    advance_arms,
-    evaluate,
     parse_orderbook,
-    theta_rejection,
 )
+from strategies.fade import FadeSnapshot as Snapshot, FadeTracker, advance_arms, evaluate, theta_rejection
 
 NOW = datetime(2026, 1, 15, 17, 35, tzinfo=UTC)
 OPEN = NOW - timedelta(minutes=5)
@@ -205,28 +202,31 @@ class StrategyTest(unittest.TestCase):
         self.assertTrue(evaluate(change_market(snap, "ETH", volume=D(0)), Strategy(), NOW).coherent)
 
     def test_exchange_event_time_closes_and_intra_poll_arm_invalidation(self):
-        scanner = MarketScanner("https://example.invalid")
+        tracker = FadeTracker()
+        scanner = MarketScanner("https://example.invalid", on_tick=tracker.on_tick, on_reset=tracker.reset)
         snap = trigger_snapshot()
         scanner._markets = dict(snap.markets)
-        scanner._arms = dict(snap.arms)
+        tracker.arms = dict(snap.arms)
         for seconds, value in ((-6, "9999"), (-5, "9999.3"), (-2, "9999.4"), (-3, "9999.2")):
             scanner._record_tick("BTC", Spot(D(value), NOW + timedelta(seconds=seconds)), NOW)
         self.assertEqual([s.price for s in scanner.snapshot().samples["BTC"]], [D(9999), D("9999.4")])
-        self.assertTrue(scanner.snapshot().arms)
+        self.assertTrue(tracker.arms)
         scanner._record_tick("BTC", Spot(D(10001), NOW), NOW)
-        self.assertFalse(scanner.snapshot().arms)
+        self.assertFalse(tracker.arms)
 
 
 class FeedTest(unittest.IsolatedAsyncioTestCase):
     async def test_blocked_consumer_cannot_miss_arming_or_momentum(self):
-        scanner = MarketScanner("https://example.invalid")
+        tracker = FadeTracker()
+        scanner = MarketScanner("https://example.invalid", on_tick=tracker.on_tick, on_reset=tracker.reset)
         clock = NOW - timedelta(seconds=19)
         markets = dict(snapshot().markets)
         blocked, release = asyncio.Event(), asyncio.Event()
         confirmed = asyncio.get_running_loop().create_future()
         notifications = []
 
-        def notify():
+        def notify(snap, now):
+            tracker.on_poll(snap, now)
             notifications.append(scanner.snapshot().polled_at)
 
         async def discover(_session, coin):
@@ -236,7 +236,7 @@ class FeedTest(unittest.IsolatedAsyncioTestCase):
             if not blocked.is_set():
                 blocked.set()
                 await release.wait()
-            signal = evaluate(snap, Strategy(), clock).signal
+            signal = evaluate(tracker.snapshot(snap), Strategy(), clock).signal
             if signal and not confirmed.done():
                 confirmed.set_result(signal)
 
@@ -250,13 +250,13 @@ class FeedTest(unittest.IsolatedAsyncioTestCase):
 
         scanner._discover = discover
         scanner._coinbase = AsyncMock()
-        with patch("scanner._now", side_effect=lambda: clock), patch("scanner.POLL_SECONDS", 0.02):
+        with patch("market._now", side_effect=lambda: clock), patch("market.POLL_SECONDS", 0.02):
             running = asyncio.create_task(scanner.run(consume, on_poll=notify))
             try:
                 async with asyncio.timeout(3):
                     await blocked.wait()
                     await publish(-16, "1000.5")
-                    self.assertTrue(scanner.snapshot().arms)
+                    self.assertTrue(tracker.arms)
                     markets["ETH"] = replace(markets["ETH"], book=Book(D(55), D(43), D(7), D(9)))
                     for seconds, price in ((-12, "1000.4"), (-7, "1000.3"), (-2, "1000.2"), (0, "1000.19")):
                         await publish(seconds, price)
@@ -294,6 +294,7 @@ class FeedTest(unittest.IsolatedAsyncioTestCase):
 
         received = asyncio.get_running_loop().create_future()
         async def consume(snap):
+            snap = tracker.snapshot(snap)
             if snap.arms and not received.done():
                 self.assertIsNone(evaluate(snap, Strategy()).signal)
                 received.set_result(next(iter(snap.arms.values())))
@@ -304,11 +305,13 @@ class FeedTest(unittest.IsolatedAsyncioTestCase):
         await runner.setup()
         self.addAsyncCleanup(runner.cleanup)
         await web.TCPSite(runner, "127.0.0.1", 0).start()
-        scanner = MarketScanner(f"http://127.0.0.1:{runner.addresses[0][1]}")
+        tracker = FadeTracker()
+        scanner = MarketScanner(f"http://127.0.0.1:{runner.addresses[0][1]}",
+                                on_tick=tracker.on_tick, on_reset=tracker.reset)
         async with serve(tick, "127.0.0.1", 0) as ws_server:
             endpoint = f"ws://127.0.0.1:{ws_server.sockets[0].getsockname()[1]}"
-            with patch("scanner.COINBASE_URL", endpoint), patch("scanner.POLL_SECONDS", 0.1):
-                running = asyncio.create_task(scanner.run(consume))
+            with patch("market.COINBASE_URL", endpoint), patch("market.POLL_SECONDS", 0.1):
+                running = asyncio.create_task(scanner.run(consume, on_poll=tracker.on_poll))
                 try:
                     self.assertEqual((await asyncio.wait_for(received, 5)).side, "Down")
                     self.assertFalse(scanner.snapshot().errors)
@@ -321,7 +324,7 @@ class FeedTest(unittest.IsolatedAsyncioTestCase):
         scanner = MarketScanner("https://example.invalid")
         rate_limited = aiohttp.ClientResponseError(None, (), status=429, headers={"Retry-After": "60"})
         scanner._discover = AsyncMock(side_effect=[rate_limited, snapshot().markets["ETH"]])
-        with self.assertLogs("scanner", "WARNING"):
+        with self.assertLogs("market", "WARNING"):
             self.assertIsNone(await scanner._poll_coin(None, "ETH", False))
         self.assertIsNone(await scanner._poll_coin(None, "ETH", True))
         self.assertEqual(scanner._discover.await_count, 1)
@@ -351,7 +354,7 @@ class FeedTest(unittest.IsolatedAsyncioTestCase):
 
         async with serve(feed, "127.0.0.1", 0) as server:
             endpoint = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
-            with patch("scanner.COINBASE_URL", endpoint), self.assertLogs("scanner", "WARNING"):
+            with patch("market.COINBASE_URL", endpoint), self.assertLogs("market", "WARNING"):
                 running = asyncio.create_task(scanner._coinbase())
                 try:
                     async with asyncio.timeout(5):

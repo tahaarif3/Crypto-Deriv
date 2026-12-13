@@ -3,8 +3,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 
-from lotto import evaluate_lotto
-from scanner import Book, Market, MarketScanner, Snapshot, Spot, completed_samples
+from strategies.lotto import evaluate_lotto
+from market import Book, Market, MarketScanner, Snapshot, Spot, completed_samples
 
 NOW = datetime(2026, 11, 28, 18, 14, tzinfo=UTC)
 

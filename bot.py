@@ -11,11 +11,12 @@ import aiohttp
 import discord
 from discord import app_commands
 
-from alerts import check_alert_headers, deliver_market_csv, money, number, record_alert_response
+from alerts import check_alert_headers, money, number, record_alert_response
 from config import Config, load_config
 from database import Database
 from fees import fill_price
-from market import COINS, ET, MarketRecorder, MarketScanner, Snapshot, completed_samples
+from market import COINS, ET, MarketScanner, Snapshot, completed_samples
+from ml.collect import sample_live, track_settlements
 from strategies import fade, lotto
 
 LOG = logging.getLogger("crypto_scanner.discord")
@@ -147,14 +148,12 @@ class ScannerBot(discord.Client):
         self.strategy = config.strategy
         self.settings_lock = asyncio.Lock()
         self.db = Database(config.database_path)
-        self.recorder = MarketRecorder(self.db) if config.data_channel_id else None
-        self.csv_writer: asyncio.Task | None = None
         self.fade = fade.FadeDelivery(self, AlertActions)
         self.lotto = lotto.LottoDelivery(self)
         self.strategies = (self.fade, self.lotto)
         self.scanner = MarketScanner(
             config.kalshi_base_url, on_tick=self.fade.tracker.on_tick,
-            on_reset=self.fade.tracker.reset, recorder=self.recorder,
+            on_reset=self.fade.tracker.reset,
         )
         self.tree = OwnerTree(self)
         register_commands(self)
@@ -170,26 +169,20 @@ class ScannerBot(discord.Client):
         self.add_view(AlertActions(self))
         await self.tree.sync()
         self.workers.append(asyncio.create_task(self.scan_forever(), name="market-feeds"))
+        if self.config.ml_collection_enabled:
+            # Both workers use the same SQLite journal and feed cache as the strategies.
+            self.workers.append(asyncio.create_task(sample_live(self.db, self.scanner), name="ml-snapshots"))
+            self.workers.append(asyncio.create_task(
+                track_settlements(self.db, self.config.kalshi_base_url), name="ml-settlements"))
         for strategy in self.strategies:
             for worker in strategy.workers():
                 self.workers.append(asyncio.create_task(worker, name=f"{strategy.name}-{worker.__name__}"))
-        if self.recorder:
-            self.csv_writer = asyncio.create_task(self.recorder.run(), name="csv-writer")
-            upload = deliver_market_csv(self, self.config.data_channel_id, self.recorder)
-            self.workers.append(asyncio.create_task(upload, name="csv-upload"))
 
     async def close(self):
         for task in self.workers:
             task.cancel()
         if self.workers:
             await asyncio.gather(*self.workers, return_exceptions=True)
-        if self.csv_writer:
-            # Stop the feeds first, then commit the last partial batch before closing SQLite.
-            self.recorder.stopping.set()
-            try:
-                await self.csv_writer
-            except Exception:
-                LOG.exception("Could not save the final market observations")
         try:
             await super().close()
         finally:
@@ -270,11 +263,8 @@ def register_commands(bot: ScannerBot) -> None:
         else:
             lotto_status = "Disabled · set a dedicated lotto channel ID to enable."
         embed.add_field(name="Lotto alerts", value=lotto_status, inline=False)
-        data_status = "Disabled · set DISCORD_DATA_CHANNEL_ID to record market data."
-        if bot.recorder:
-            state = bot.recorder.write_error or bot.recorder.upload_status
-            data_status = f"Recording to <#{bot.config.data_channel_id}> · {state}"
-        embed.add_field(name="15-minute CSV exports", value=data_status, inline=False)
+        embed.add_field(name="ML collection", value="5s snapshots and settlements"
+                        if bot.config.ml_collection_enabled else "Disabled", inline=False)
         tier = "Gold" if bot.config.gold else "standard"
         embed.add_field(name="Journal", value=f"Manual fills · {tier} fee model", inline=False)
         embed.add_field(name="Process started", value=discord.utils.format_dt(bot.started, "R"))

@@ -10,18 +10,40 @@ import aiosqlite
 
 from fees import CENT, ZERO, fill_price, full_contracts, order_fee
 
+# All timestamps are UTC Unix seconds. Keep settlement fields out of feature rows.
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS market_prices (
-    window_start INTEGER NOT NULL,
-    coin TEXT NOT NULL,
-    first_at REAL,
-    start_usd TEXT,
-    last_at REAL,
-    end_usd TEXT,
-    message_id INTEGER,
-    PRIMARY KEY(window_start, coin)
+CREATE TABLE IF NOT EXISTS markets (
+    ticker TEXT PRIMARY KEY,
+    coin TEXT NOT NULL CHECK(coin IN ('BTC','ETH')),
+    open_ts INTEGER NOT NULL,
+    close_ts INTEGER NOT NULL,
+    strike_usd REAL,
+    strike_type TEXT,
+    status TEXT NOT NULL,
+    result TEXT CHECK(result IS NULL OR (result IN ('yes','no') AND status='finalized')),
+    settlement_price_usd REAL,
+    settled_at REAL,
+    checked_at REAL NOT NULL
 );
-CREATE INDEX IF NOT EXISTS unsent_prices ON market_prices(window_start) WHERE message_id IS NULL;
+CREATE INDEX IF NOT EXISTS markets_due ON markets(status,close_ts);
+CREATE TABLE IF NOT EXISTS snapshots (
+    ticker TEXT NOT NULL REFERENCES markets(ticker),
+    source TEXT NOT NULL CHECK(source IN ('live_5s','history_1m')),
+    bucket_ts INTEGER NOT NULL,
+    observed_at REAL NOT NULL,
+    seconds_remaining REAL NOT NULL,
+    spot_ts REAL, book_ts REAL, spot_usd REAL,
+    spot_open_usd REAL, spot_high_usd REAL, spot_low_usd REAL, spot_volume_1m REAL,
+    spot_volume_24h REAL, last_size REAL, trade_side TEXT, spot_bid_usd REAL, spot_ask_usd REAL,
+    yes_bid_cents REAL, yes_ask_cents REAL, no_bid_cents REAL, no_ask_cents REAL,
+    spread_cents REAL, yes_depth REAL, no_depth REAL,
+    yes_open_bid_cents REAL, yes_open_ask_cents REAL, last_price_cents REAL,
+    market_volume REAL, market_volume_1m REAL, open_interest REAL,
+    quality TEXT NOT NULL,
+    PRIMARY KEY(ticker,source,bucket_ts)
+);
+CREATE INDEX IF NOT EXISTS snapshot_time ON snapshots(source,bucket_ts);
+
 CREATE TABLE IF NOT EXISTS settings (
     name TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -223,37 +245,71 @@ class Database:
         async with conn.execute(sql, params) as cursor:
             return await cursor.fetchone()
 
-    async def save_window_prices(self, rows) -> None:
-        """Keep the earliest open and latest close through reconnects and restarts."""
+    async def save_dataset(self, markets: list[dict], snapshots: list[dict]) -> None:
+        """Atomically import a batch. A live observation cannot overwrite a finalized result."""
         async with self._transaction(write=True) as conn:
             await conn.executemany(
-                """
-                INSERT INTO market_prices(window_start,coin,first_at,start_usd,last_at,end_usd)
-                VALUES(?,?,?,?,?,?)
-                ON CONFLICT(window_start,coin) DO UPDATE SET
-                    first_at=CASE WHEN first_at IS NULL OR excluded.first_at<first_at
-                                  THEN excluded.first_at ELSE first_at END,
-                    start_usd=CASE WHEN first_at IS NULL OR excluded.first_at<first_at
-                                   THEN excluded.start_usd ELSE start_usd END,
-                    last_at=CASE WHEN last_at IS NULL OR excluded.last_at>=last_at
-                                 THEN excluded.last_at ELSE last_at END,
-                    end_usd=CASE WHEN last_at IS NULL OR excluded.last_at>=last_at
-                                 THEN excluded.end_usd ELSE end_usd END
-                WHERE message_id IS NULL
-                """, rows,
-            )
+                """INSERT INTO markets(ticker,coin,open_ts,close_ts,strike_usd,strike_type,status,
+                       result,settlement_price_usd,settled_at,checked_at)
+                   VALUES(:ticker,:coin,:open_ts,:close_ts,:strike_usd,:strike_type,:status,
+                       :result,:settlement_price_usd,:settled_at,:checked_at)
+                   ON CONFLICT(ticker) DO UPDATE SET
+                       strike_usd=coalesce(excluded.strike_usd,markets.strike_usd),
+                       strike_type=coalesce(excluded.strike_type,markets.strike_type),
+                       status=excluded.status, result=excluded.result,
+                       settlement_price_usd=coalesce(excluded.settlement_price_usd,markets.settlement_price_usd),
+                       settled_at=coalesce(excluded.settled_at,markets.settled_at),
+                       checked_at=excluded.checked_at
+                   WHERE markets.status!='finalized' OR
+                         (excluded.status='finalized' AND excluded.result IS NOT NULL)""", markets)
+            if snapshots:
+                await conn.executemany(
+                    """INSERT INTO snapshots VALUES(
+                       :ticker,:source,:bucket_ts,:observed_at,:seconds_remaining,
+                       :spot_ts,:book_ts,:spot_usd,:spot_open_usd,:spot_high_usd,:spot_low_usd,:spot_volume_1m,
+                       :spot_volume_24h,:last_size,:trade_side,:spot_bid_usd,:spot_ask_usd,
+                       :yes_bid_cents,:yes_ask_cents,:no_bid_cents,:no_ask_cents,:spread_cents,:yes_depth,:no_depth,
+                       :yes_open_bid_cents,:yes_open_ask_cents,:last_price_cents,
+                       :market_volume,:market_volume_1m,:open_interest,:quality)
+                       ON CONFLICT(ticker,source,bucket_ts) DO UPDATE SET
+                       spot_usd=excluded.spot_usd,spot_ts=excluded.spot_ts,
+                       spot_open_usd=excluded.spot_open_usd,spot_high_usd=excluded.spot_high_usd,
+                       spot_low_usd=excluded.spot_low_usd,spot_volume_1m=excluded.spot_volume_1m,
+                       book_ts=excluded.book_ts,yes_bid_cents=excluded.yes_bid_cents,
+                       yes_ask_cents=excluded.yes_ask_cents,no_bid_cents=excluded.no_bid_cents,
+                       no_ask_cents=excluded.no_ask_cents,spread_cents=excluded.spread_cents,
+                       yes_open_bid_cents=excluded.yes_open_bid_cents,yes_open_ask_cents=excluded.yes_open_ask_cents,
+                       last_price_cents=excluded.last_price_cents,market_volume_1m=excluded.market_volume_1m,
+                       open_interest=excluded.open_interest,quality=excluded.quality
+                       WHERE snapshots.source='history_1m' AND snapshots.quality!='ok' AND excluded.quality='ok'""",
+                    snapshots)
 
-    async def next_price_window(self, before: int) -> list:
-        async with self._transaction() as conn:
-            return await conn.execute_fetchall(
-                """SELECT window_start,coin,start_usd,end_usd FROM market_prices
-                   WHERE window_start=(SELECT MIN(window_start) FROM market_prices
-                                       WHERE message_id IS NULL AND window_start<?)""", (before,),
-            )
-
-    async def confirm_price_window(self, window: int, message_id: int) -> None:
+    async def pending_markets(self, now: float) -> list:
         async with self._transaction(write=True) as conn:
-            await conn.execute("UPDATE market_prices SET message_id=? WHERE window_start=?", (message_id, window))
+            rows = await conn.execute_fetchall(
+                """SELECT ticker,coin,open_ts,close_ts FROM markets
+                   WHERE close_ts<=? AND status NOT IN ('finalized','voided','canceled')
+                   ORDER BY checked_at LIMIT 20""", (now,))
+            await conn.executemany("UPDATE markets SET checked_at=? WHERE ticker=?",
+                                   [(now, row["ticker"]) for row in rows])
+            return rows
+
+    async def dataset_stats(self) -> dict:
+        async with self._transaction() as conn:
+            counts = await self._one(conn, """SELECT count(*) contracts,count(result) labeled,
+                min(open_ts) first_open,max(close_ts) last_close,
+                coalesce((max(close_ts)-min(open_ts))/900*2-count(*),0) missing_contract_slots
+                FROM markets""")
+            rows = await conn.execute_fetchall("""SELECT source,coin,count(*) AS samples,
+                sum(quality='ok') AS usable, count(DISTINCT ticker) AS markets,
+                max(observed_at) AS latest_observation
+                FROM snapshots JOIN markets USING(ticker) GROUP BY source,coin""")
+            pairs = await self._one(conn, """SELECT count(*) FROM (
+                SELECT open_ts FROM markets JOIN snapshots USING(ticker)
+                WHERE source='history_1m' AND observed_at=open_ts+300 AND quality='ok'
+                      AND result IS NOT NULL
+                GROUP BY open_ts HAVING count(DISTINCT coin)=2)""")
+            return {**dict(counts), "paired_history_at_5m": pairs[0], "coverage": [dict(r) for r in rows]}
 
     async def get_config(self) -> dict[str, str]:
         async with self._transaction() as conn:

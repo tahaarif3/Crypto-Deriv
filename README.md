@@ -41,27 +41,62 @@ Edit `.env` and fill in `DISCORD_BOT_TOKEN`, `DISCORD_ALERT_CHANNEL_ID`, and `DI
 
 To enable lotto alerts, create a second text channel, grant the bot **View Channel**, **Send Messages**, and **Embed Links**, and copy its ID to `DISCORD_LOTTO_CHANNEL_ID` in the same environment file. Restart the bot after changing a destination. A blank or invalid lotto ID, or one matching the fade channel, disables lotto delivery.
 
-For [15-minute CSV exports](#15-minute-csv-exports), set `DISCORD_DATA_CHANNEL_ID` to a separate text channel where the bot can **View Channel**, **Send Messages**, and **Attach Files**.
-
 ```bash
 .venv/bin/python bot.py
 ```
 
 On Windows, run `.\.venv\Scripts\python.exe bot.py`. After command sync, open `/status` in Discord and then `/scan`. `/scan` gives a decision and reasons even when no alert qualifies. A fresh installation starts with an empty journal. Press Ctrl+C to stop the foreground process.
 
-## 15-minute CSV exports
+## Collecting ML data
 
-Create a channel such as `#15min-data`, copy its numeric ID into `DISCORD_DATA_CHANNEL_ID` in `.env`, restart the bot, and check **15-minute CSV exports** in `/status`. Grant **View Channel**, **Send Messages**, and **Attach Files** there. A blank or invalid ID or one matching either alert channel disables recording and uploads. The recorder runs independently of the alert switches.
+Run commands from the repo root with the installed virtual environment. On Windows use `.venv\Scripts\python.exe` in place of `.venv/bin/python`. The standalone collector uses public market data and needs no Discord credentials. It reads the same `DATABASE_PATH` and `KALSHI_BASE_URL` as the bot.
 
-After each UTC quarter-hour the bot posts a price summary with a two-row CSV, one row each for BTC and ETH. For example, `BTC-ETH_2026-12-13_1400-1415_UTC.csv` covers 14:00 up to but excluding 14:15 UTC. The CSV includes the window times, coin, start and end prices in USD, dollar change, percentage change and direction. Direction is **Up**, **Down** or **Flat** based on the unrounded price difference.
+```bash
+.venv/bin/python -m ml.collect live
+.venv/bin/python -m ml.collect status
+.venv/bin/python -m ml.collect backfill --days 30
+.venv/bin/python -m ml.collect backfill --start 2026-12-01 --end 2026-12-02
+```
 
-Prices come from the Coinbase BTC-USD and ETH-USD ticker streams. These are spot movements and can differ from official contract settlement. The bot uses the first trade observed in the opening 15 seconds and the last trade in the closing 15 seconds, by exchange timestamp. A trade exactly at 14:15 belongs to the next window. Delivery waits 15 seconds after the close for late ticks. If either boundary is missing, the missing price, change and direction show `N/A`. This can happen on a mid-window start or a feed outage.
+- **Live** runs until Ctrl+C. Add `--seconds 60` for a short test. The Discord bot already runs these workers by default. Use one live collector per database. If running standalone alongside Discord, set `ML_COLLECTION_ENABLED=false` in the bot's environment.
+- **Status** prints label counts and usable observations by coin and source. `missing_contract_slots` counts absent quarter-hour contracts between the first and last recorded windows, including exchange breaks. `paired_history_at_5m` counts windows with labeled BTC and ETH markets and usable one-minute candles ending exactly five minutes after opening. The time fields are Unix seconds.
+- **Backfill** imports completed UTC quarter-hours in the range from start up to but excluding end. The default end is the most recent completed quarter-hour. The collector saves batches and can rerun an overlapping range to repair missing candles. It queries both [recent and archived Kalshi data](https://docs.kalshi.com/getting_started/historical_data) as needed. Archived periods can take longer because they use individual contract requests. For experiments, set an alternate file before the subcommand, e.g. `python -m ml.collect --database research.sqlite3 backfill --days 1`.
 
-SQLite keeps the boundary prices and Discord delivery IDs across restarts. The bot retries failed uploads after 60 seconds. It records no tick-by-tick archive and does not backfill downtime. The first partial window may have missing prices.
+### Dataset
+
+The database keeps two tables for modeling. Prices of the underlying asset are in USD and contract quotes are in cents. These tables do not change the manual journal.
+
+- `markets` stores each ticker, coin, window, strike and status. A background task checks closed contracts every 30 seconds. Only finalized Kalshi YES/NO results are labels. The official expiration value is stored separately from Coinbase spot. Unresolved contracts are checked again after restart.
+- `snapshots` stores one row per ticker, source and time bucket. `live_5s` samples the latest Coinbase ticker and Kalshi book every five seconds. It includes the latest trade size and side, rolling 24h Coinbase volume, spot bid/ask, contract bids/asks, spread, best bid depths, cumulative market volume and open interest when supplied. Missing active contracts leave gaps. The recorder flags stale inputs, missing prices and invalid quotes in `quality`.
+- `history_1m` combines [Coinbase minute candles](https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-product-candles) with [Kalshi minute candles](https://docs.kalshi.com/api-reference/market/batch-get-market-candlesticks). Both are aligned to minute **end**. Per-minute volumes are separate from cumulative or 24h fields. Historical depth and tick-level details stay null. Missing minutes are flagged and never filled using later prices.
+
+For a five-minute forecast use only observations with `observed_at <= open_ts + 300` and `quality = 'ok'`. Live `bucket_ts` rounds down and can precede the actual sample, so filter on `observed_at`. Live `book_ts` is the polling round start. Historical timestamps describe candle boundaries, without a guarantee of publication latency. Historical and live rows can coexist for one ticker. Choose a single source per example, keep BTC and ETH from the same window together in chronological splits, and reserve results, expiration values and settlement times for evaluation.
+
+## Five-minute model features
+
+Run [ml/features.py](ml/features.py) alongside the collector. It opens SQLite read-only and writes a separate, Git-ignored CSV under `Private/`. Run it again to refresh the export.
+
+```bash
+.venv/bin/python -m ml.features
+.venv/bin/python -m ml.features --source live_5s --include-unlabeled
+```
+
+The default file is `Private/features_history_1m.csv`. The second command writes `Private/features_live_5s.csv` when at least one complete pair is available. Use `--database PATH` or `--output PATH.csv` to override the paths.
+
+Each window contributes two rows in chronological order. Use only `FEATURE_COLUMNS` as model inputs. The five metadata columns are `open_ts`, `asof_ts`, `coin`, `ticker` and `source`. The target `label_yes` is 1 for a finalized YES, 0 for a finalized NO and blank for an unresolved contract when explicitly included. Keep both coins from a window in the same train or test partition.
+
+The builder samples minutes 1 through 5. Historical checkpoints use the exact candle end. Live checkpoints use a fresh observation at or before the mark, at most five seconds old, with additional spot and book freshness checks. A missing checkpoint for either coin excludes the pair. The CLI reports skipped windows. Verify historical publication delays separately before simulating fills.
+
+| Inputs | Definition |
+| --- | --- |
+| Asset and time (4) | ETH indicator, sine and cosine of UTC time of day, weekend indicator |
+| Spot and strike (9) | Distance from strike, 1-, 3- and 4-minute returns, change in successive returns, population standard deviation of four returns, high-to-low range of sampled prices, fraction on the YES side and crossing count between samples. Price changes use basis points (100 bps = 1%). |
+| Kalshi (7) | YES midpoint on a 0–1 scale, spread and 1- and 4-minute midpoint changes in cents, log(1 + open interest), log(1 + four-minute volume) and last minute's volume share. Volume sums minutes 2–5 for history and uses cumulative differences for live. |
+| Paired coin (6) | Other coin's strike distance and 1-minute return, target minus peer 3-minute return, agreement on strike side, correlation of four paired returns and target minus peer YES midpoint. Constant return series and zero-volume shares produce zero. |
 
 ## Adding a strategy
 
-The six shared modules are [bot.py](bot.py) for startup and Discord commands, [market.py](market.py) for feeds and recording, [config.py](config.py) for settings, [database.py](database.py) for persistence, [fees.py](fees.py) for pricing and sizing, and [alerts.py](alerts.py) for Discord delivery.
+The six shared modules are [bot.py](bot.py) for startup and Discord commands, [market.py](market.py) for feeds and snapshots, [config.py](config.py) for settings, [database.py](database.py) for persistence, [fees.py](fees.py) for pricing and sizing, and [alerts.py](alerts.py) for Discord delivery.
 
 1. Add one file under `strategies/`. [lotto.py](strategies/lotto.py) shows a strategy that evaluates the latest snapshot. [fade.py](strategies/fade.py) also tracks changes between polls.
 2. Give its delivery object a unique `name`, a synchronous `on_poll(snapshot, now)` method, and a `workers()` method returning background coroutines. Keep polling free of I/O. Handle slow work like Discord sends in workers.
@@ -113,7 +148,7 @@ The six shared modules are [bot.py](bot.py) for startup and Discord commands, [m
 | --- | --- |
 | `/scan` | Current BTC and ETH markets, quotes, depth, and the qualifying **fade** setup or rejection reasons. |
 | `/lotto` | Private preview in the lotto channel. Shows which breakout gates pass or why each coin is waiting. |
-| `/status` | Feed and bot health, alert settings and CSV delivery status. |
+| `/status` | Feed and bot health, alert settings and ML collection settings. |
 | `/log` | Record an actual or paper fill. Supply the coin, side, full-contract quantity, and entry price in cents. Add a sale price or settlement outcome to log an already completed position. |
 | `/history` | Recent trades and their IDs, including open and partially closed positions. Set `limit` to change the row count. |
 | `/pnl` | Validation progress toward 100 completed trades and results under the recorded, standard, and Gold fee tiers. |

@@ -111,7 +111,7 @@ class Config:
     database_path: str
     strategy: Strategy
     lotto_channel_id: int | None = None
-    data_channel_id: int | None = None
+    ml_collection_enabled: bool = True
 
 
 def _discord_id(name: str) -> int:
@@ -143,12 +143,9 @@ def _default_database() -> Path:
     return directory / "crypto-scanner" / "scanner.sqlite3"
 
 
-def load_config(env_file: str | Path = ".env") -> Config:
-    """Process environment takes precedence over values in the local .env."""
+def collection_config(env_file: str | Path = ".env") -> tuple[str, str]:
+    """Public feeds and SQLite are usable without a Discord login."""
     load_dotenv(dotenv_path=env_file, override=False)
-    token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
-    if not token:
-        raise ValueError("Set DISCORD_BOT_TOKEN in the environment or .env")
     base_url = os.getenv("KALSHI_BASE_URL", "https://external-api.kalshi.com/trade-api/v2").strip().rstrip("/")
     url = urlsplit(base_url)
     if url.scheme not in {"https", "http"} or not url.hostname or url.query or url.fragment or url.username:
@@ -162,6 +159,15 @@ def load_config(env_file: str | Path = ".env") -> Config:
     database_path = database_path.strip()
     if not database_path:
         raise ValueError("DATABASE_PATH must identify a SQLite database")
+    return base_url, database_path
+
+
+def load_config(env_file: str | Path = ".env") -> Config:
+    """Process environment takes precedence over values in the local .env."""
+    base_url, database_path = collection_config(env_file)
+    token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+    if not token:
+        raise ValueError("Set DISCORD_BOT_TOKEN in the environment or .env")
     settings = {
         item.name: _parse(item.name.upper(), os.environ[item.name.upper()], item.default)
         for item in fields(Strategy) if item.name.upper() in os.environ
@@ -193,6 +199,6 @@ def load_config(env_file: str | Path = ".env") -> Config:
         gold=bool(_parse("ROBINHOOD_GOLD_ENABLED", os.getenv("ROBINHOOD_GOLD_ENABLED", "false"), False)),
         database_path=database_path,
         strategy=Strategy(**settings),
+        ml_collection_enabled=_parse("ML_COLLECTION_ENABLED", os.getenv("ML_COLLECTION_ENABLED", "true"), True),
         lotto_channel_id=lotto_channel_id,
-        data_channel_id=_optional_channel("DISCORD_DATA_CHANNEL_ID", fade_channel_id, lotto_channel_id),
     )

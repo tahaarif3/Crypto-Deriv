@@ -19,8 +19,6 @@ import aiohttp
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-from database import Database
-
 log = logging.getLogger(__name__)
 COINS = ("BTC", "ETH")
 SERIES = {coin: f"KX{coin}15M" for coin in COINS}
@@ -129,6 +127,17 @@ class Market:
     yes_ask: Decimal | None = None
     no_bid: Decimal | None = None
     no_ask: Decimal | None = None
+    open_interest: Decimal | None = None
+    last_price: Decimal | None = None
+    strike_type: str | None = None
+
+
+def optional_number(value: object) -> Decimal | None:
+    # Optional analytics fields must never interrupt scanning.
+    try:
+        return _number(value) if value is not None else None
+    except ValueError:
+        return None
 
 
 def _listed_quote(row: dict, key: str) -> Decimal | None:
@@ -159,13 +168,22 @@ def active_market(rows: list, coin: str, now: datetime) -> Market | None:
     if strike <= 0 or volume < 0:
         raise ValueError(f"Invalid {coin} floor strike or volume")
     quotes = {key: _listed_quote(row, key) for key in ("yes_bid", "yes_ask", "no_bid", "no_ask")}
-    return Market(coin, ticker, strike, opened, closed, volume, **quotes)
+    interest = optional_number(row.get("open_interest_fp", row.get("open_interest")))
+    last = optional_number(row.get("last_price_dollars"))
+    return Market(coin, ticker, strike, opened, closed, volume, **quotes,
+                  open_interest=interest, last_price=last * HUNDRED if last is not None else None,
+                  strike_type=row.get("strike_type"))
 
 
 @dataclass(frozen=True)
 class Spot:
     price: Decimal
     time: datetime
+    size: Decimal | None = None
+    side: str | None = None
+    volume_24h: Decimal | None = None
+    bid: Decimal | None = None
+    ask: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -199,72 +217,6 @@ def completed_samples(snapshot: Snapshot, coin: str, now: datetime, count: int =
     return tuple(by_bucket[index] for index in bins)
 
 
-class MarketRecorder:
-    """Track the opening and closing Coinbase trades for each UTC quarter-hour."""
-
-    def __init__(self, db: Database):
-        self.db = db
-        self.pending: dict[tuple[int, str], tuple[Spot | None, Spot | None]] = {}
-        self.current_window: int | None = None
-        self.ready_before = 0
-        self.ready = asyncio.Event()
-        self.stopping = asyncio.Event()
-        self.write_error = ""
-        self.upload_status = "Waiting for a completed window"
-
-    def tick(self, coin: str, tick: Spot):
-        # Use exchange time, even if a final trade arrives after the quarter-hour.
-        stamp = tick.time.timestamp()
-        window = int(stamp) // WINDOW_SECONDS * WINDOW_SECONDS
-        offset = stamp - window
-        key = (window, coin)
-        first, last = self.pending.get(key, (None, None))
-        if offset < MAX_SPOT_AGE_SECONDS and (first is None or tick.time < first.time):
-            self.pending[key] = (tick, last)
-        elif offset >= WINDOW_SECONDS - MAX_SPOT_AGE_SECONDS and (last is None or tick.time >= last.time):
-            self.pending[key] = (first, tick)
-
-    async def flush(self, now: datetime):
-        stamp = int(now.timestamp())
-        window = stamp // WINDOW_SECONDS * WINDOW_SECONDS
-        if self.current_window != window:
-            # Even a complete feed outage produces a report with unavailable prices.
-            for coin in COINS:
-                self.pending.setdefault((window, coin), (None, None))
-            self.current_window = window
-        if self.pending:
-            batch = self.pending.copy()
-            await self.db.save_window_prices([
-                (start, coin,
-                 first.time.timestamp() if first else None, str(first.price) if first else None,
-                 last.time.timestamp() if last else None, str(last.price) if last else None)
-                for (start, coin), (first, last) in batch.items()
-            ])
-            # A newer tick may have arrived during the commit.
-            for key, saved in batch.items():
-                if self.pending[key] == saved:
-                    del self.pending[key]
-        # Wait until any final tick for the previous window would be stale.
-        cutoff = (stamp - MAX_SPOT_AGE_SECONDS) // WINDOW_SECONDS * WINDOW_SECONDS
-        if cutoff > self.ready_before:
-            self.ready_before = cutoff
-            self.ready.set()
-
-    async def run(self):
-        while not self.stopping.is_set():
-            try:
-                await self.flush(_now())
-                self.write_error = ""
-            except Exception as exc:
-                self.write_error = f"CSV write failed ({type(exc).__name__}), retrying"
-                log.exception(self.write_error)
-            try:
-                await asyncio.wait_for(self.stopping.wait(), timeout=1)
-            except TimeoutError:
-                pass
-        await self.flush(_now())
-
-
 @dataclass
 class _Retry:
     delay: float = POLL_SECONDS
@@ -288,11 +240,10 @@ def _retry_after(value: str | None) -> float:
 class MarketScanner:
     """A single writer publishes matched REST rounds; Discord consumes the latest round."""
 
-    def __init__(self, base_url: str, *, on_tick=None, on_reset=None, recorder: MarketRecorder | None = None):
+    def __init__(self, base_url: str, *, on_tick=None, on_reset=None):
         self.base_url = base_url.rstrip("/")
         self.on_tick = on_tick
         self.on_reset = on_reset
-        self.recorder = recorder
         self._markets: dict[str, Market] = {}
         self._spots: dict[str, Spot] = {}
         # Keep four completed 5s bars plus the in-progress bar.
@@ -314,8 +265,6 @@ class MarketScanner:
         previous = self._spots.get(coin)
         if tick.price <= 0 or not fresh(tick.time, now, MAX_SPOT_AGE_SECONDS):
             return False
-        if self.recorder:
-            self.recorder.tick(coin, tick)
         if previous and tick.time < previous.time:
             return False
         if previous and (tick.time - previous.time).total_seconds() > MAX_SPOT_AGE_SECONDS:
@@ -433,7 +382,12 @@ class MarketScanner:
                         coin = PRODUCTS.get(message.get("product_id"))
                         if message.get("type") != "ticker" or not coin:
                             continue
-                        tick = Spot(_number(message["price"]), _timestamp(message["time"]))
+                        tick = Spot(
+                            _number(message["price"]), _timestamp(message["time"]),
+                            optional_number(message.get("last_size")), message.get("side"),
+                            optional_number(message.get("volume_24h")), optional_number(message.get("best_bid")),
+                            optional_number(message.get("best_ask")),
+                        )
                         if not self._record_tick(coin, tick, _now()):
                             continue
                         last_tick[coin] = loop.time()
@@ -460,7 +414,7 @@ class MarketScanner:
             except Exception:
                 log.exception("Snapshot consumer failed")
 
-    async def run(self, on_snapshot: Callable[[Snapshot], Awaitable[None]], *,
+    async def run(self, on_snapshot: Callable[[Snapshot], Awaitable[None]] | None = None, *,
                   on_poll: Callable[[Snapshot, datetime], None] | None = None) -> None:
         """Publish each round, then call a synchronous wakeup hook. Cancel to close feeds."""
         timeout = aiohttp.ClientTimeout(total=6)
@@ -470,4 +424,5 @@ class MarketScanner:
         ):
             group.create_task(self._coinbase(), name="coinbase-tickers")
             group.create_task(self._poll(session, on_poll), name="kalshi-markets")
-            group.create_task(self._dispatch(on_snapshot), name="scanner-dispatch")
+            if on_snapshot is not None:
+                group.create_task(self._dispatch(on_snapshot), name="scanner-dispatch")

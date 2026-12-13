@@ -401,7 +401,12 @@ class Database:
                            CASE WHEN markets.status='finalized' THEN markets.settlement_price_usd END),
                        settled_at=coalesce(excluded.settled_at,
                            CASE WHEN markets.status='finalized' THEN markets.settled_at END),
-                       checked_at=excluded.checked_at
+                       -- An incomplete final listing must not reset the detail retry
+                       -- clock. pending_markets advances it when claiming a lookup.
+                       checked_at=CASE WHEN markets.status='finalized' AND
+                           (coalesce(excluded.result,markets.result) IS NULL OR
+                            coalesce(excluded.settlement_price_usd,markets.settlement_price_usd) IS NULL)
+                           THEN markets.checked_at ELSE excluded.checked_at END
                    WHERE markets.status NOT IN ('finalized','voided','canceled')
                          OR excluded.status='finalized' OR excluded.status=markets.status""", markets)
             if snapshots:

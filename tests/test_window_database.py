@@ -137,3 +137,14 @@ class WindowDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.db.spot_market_gaps(START, START + 2700), [START + 1800])
         row = self.view_rows()[0]
         self.assertEqual((row["kalshi_result"], row["kalshi_settlement_price_usd"]), ("no", 42001))
+
+    async def test_incomplete_listings_do_not_postpone_detail_retry(self):
+        close = START + 900
+        listings = [market(status="finalized", value=42000), market("ETH", status="finalized", result="yes")]
+        await self.db.save_dataset(listings, [])
+        expected = {m["ticker"] for m in listings}
+        self.assertEqual({r["ticker"] for r in await self.db.pending_markets(close + 2000)}, expected)
+        for elapsed in range(2300, 4000, 300):
+            await self.db.save_dataset([{**m, "checked_at": close + elapsed} for m in listings], [])
+            self.assertEqual(await self.db.pending_markets(close + elapsed), [])
+        self.assertEqual({r["ticker"] for r in await self.db.pending_markets(close + 4001)}, expected)

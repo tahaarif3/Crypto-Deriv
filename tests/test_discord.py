@@ -1,4 +1,6 @@
 import asyncio
+import csv
+import io
 import tempfile
 import unittest
 from dataclasses import replace
@@ -208,12 +210,37 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_setup_hook_restores_persistent_view_and_only_declares_expected_commands(self):
         with patch.object(self.bot.tree, "sync", new=AsyncMock()), patch.object(self.bot, "scan_forever", new=AsyncMock()), \
-             patch.object(self.bot.fade, "deliver_forever", new=AsyncMock()), patch.object(self.bot.fade, "refresh_clocks", new=AsyncMock()):
+             patch.object(self.bot.fade, "deliver_forever", new=AsyncMock()), patch.object(self.bot.fade, "refresh_clocks", new=AsyncMock()), \
+             patch("bot.sample_live", new=AsyncMock()), patch("bot.track_settlements", new=AsyncMock()), \
+             patch("bot.track_windows", new=AsyncMock()) as windows:
             await self.bot.setup_hook()
+        windows.assert_called_once_with(self.bot.db)
         self.assertEqual(len(self.bot.persistent_views), 1)
         commands = {cmd.name: cmd.to_dict(self.bot.tree) for cmd in self.bot.tree.get_commands()}
-        self.assertEqual(set(commands), {"scan", "status", "pnl", "config", "summary", "history", "log"})
+        self.assertEqual(set(commands), {"scan", "status", "pnl", "config", "summary", "history", "log", "dataset"})
         self.assertTrue(all(len(c["description"]) <= 100 for c in commands.values()))
+
+    async def test_dataset_downloads_only_completed_public_windows(self):
+        command = self.bot.tree.get_command("dataset").callback
+        empty = interaction()
+        await command(empty)
+        self.assertIn("No completed windows", empty.followup.send.await_args.args[0])
+        last = int(self.now.timestamp()) // 900 * 900 - 900
+        candle = dict(window_start=last, spot_open=100, spot_high=102, spot_low=99, spot_close=101)
+        await self.bot.db.save_spot_windows("BTC", [candle, dict(candle, window_start=last - 86400)])
+        call = interaction()
+        async def inspect_download(message, *, file, ephemeral):
+            self.assertTrue(ephemeral)
+            self.assertIn("1 of 192", message)
+            rows = list(csv.DictReader(io.StringIO(file.fp.read().decode())))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["coin"], "BTC")
+            self.assertEqual(rows[0]["spot_direction"], "up")
+            self.assertEqual(rows[0]["kalshi_result"], "")
+            self.assertEqual(rows[0]["start_utc"], datetime.fromtimestamp(last, UTC).isoformat())
+        call.followup.send.side_effect = inspect_download
+        await command(call)
+        call.followup.send.assert_awaited_once()
 
     async def test_gates_and_manual_trade_commands(self):
         self.bot.strategy = replace(self.bot.strategy, alerts_enabled=False)

@@ -17,10 +17,12 @@ from market import (
     COINS, MAX_BOOK_AGE_SECONDS, MAX_SPOT_AGE_SECONDS, SAMPLE_SECONDS, SERIES, WINDOW_SECONDS,
     MarketScanner, Snapshot, _retry_after, _timestamp, optional_number,
 )
+from ml.windows import backfill_windows, track_windows
 
 LOG = logging.getLogger(__name__)
 COINBASE = "https://api.exchange.coinbase.com/products"
 DAY = 86400
+MARKET_RECHECK_SECONDS = 300
 
 
 def num(value):
@@ -167,9 +169,15 @@ class PublicData:
         while True:
             page = await self.get(path, **params)
             for item in page["markets"]:
-                closed = _timestamp(item["close_time"]).timestamp()
-                if start < closed <= end:
-                    yield contract(item, coin)
+                try:
+                    closed = _timestamp(item["close_time"]).timestamp()
+                    if not start < closed <= end:
+                        continue
+                    market = contract(item, coin)
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    LOG.warning("Skipping malformed %s market listing in UTC range [%d, %d)", coin, start, end)
+                    continue
+                yield market
             cursor = page.get("cursor")
             if not cursor:
                 return
@@ -228,6 +236,61 @@ async def backfill(db, api, start, end):
         raise ValueError("No 15-minute contracts found in the requested range")
 
 
+async def _repair_market_range(db, api, start, end):
+    """Discover missing markets and refresh incomplete results using the exchange's own listings."""
+    resolved = await db.resolved_market_windows(start, end)
+    for coin in COINS:
+        missing = {ts for ts in range(start, end, WINDOW_SECONDS) if (coin, ts) not in resolved}
+        if not missing:
+            continue
+        try:
+            batch = {}
+            async for market in api.listings(coin, min(missing), max(missing) + WINDOW_SECONDS, archived=False):
+                if market["open_ts"] in missing:
+                    batch[market["ticker"]] = market
+            if batch:
+                # Listing data provides contract metadata and official outcomes only.
+                await db.save_dataset(list(batch.values()), [])
+        except (aiohttp.ClientError, TimeoutError, KeyError, TypeError, ValueError):
+            LOG.exception("Will retry %s market listings for UTC range [%d, %d)", coin, start, end)
+
+
+async def reconcile_markets(db, api, now, cursor=0):
+    """Repair the most recent day first, then rotate through one older day with known spot windows."""
+    end = int(now) // WINDOW_SECONDS * WINDOW_SECONDS
+    recent = max(0, end - DAY)
+    await _repair_market_range(db, api, recent, end)
+    if cursor >= recent:
+        return 0
+    gaps = await db.spot_market_gaps(cursor, recent, limit=1)
+    if not gaps:
+        return 0
+
+    # Archived series listings have no date filter. Leave those to explicit historical
+    # backfills, and jump directly to older gaps that the date-filtered API can serve.
+    cutoff = _timestamp((await api.get("/historical/cutoff"))["market_settled_ts"]).timestamp()
+    floor = max(0, int(cutoff) // WINDOW_SECONDS * WINDOW_SECONDS)
+    if gaps[0] < floor:
+        gaps = await db.spot_market_gaps(floor, recent, limit=1) if floor < recent else []
+        if not gaps:
+            return 0
+    left = gaps[0]
+    right = min(recent, left + DAY)
+    await _repair_market_range(db, api, left, right)
+    # An unlisted maintenance slot must not keep newer repairable windows waiting.
+    return right
+
+
+async def _track_market_listings(db, api):
+    cursor = 0
+    while True:
+        try:
+            cursor = await reconcile_markets(db, api, time.time(), cursor)
+        except Exception:
+            LOG.exception("Could not reconcile recent Kalshi market listings")
+        await asyncio.sleep(MARKET_RECHECK_SECONDS)
+
+
 async def settle_due(db, api, now):
     for row in await db.pending_markets(now):
         ticker = row["ticker"]
@@ -261,8 +324,9 @@ async def sample_live(db, scanner):
 
 
 async def track_settlements(db, base_url):
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session, asyncio.TaskGroup() as group:
         api = PublicData(session, base_url)
+        group.create_task(_track_market_listings(db, api))
         while True:
             try:
                 await settle_due(db, api, time.time())
@@ -275,7 +339,7 @@ async def live(db, base_url, seconds):
     scanner = MarketScanner(base_url)
     async with asyncio.TaskGroup() as group:
         workers = [group.create_task(task) for task in (
-            scanner.run(), sample_live(db, scanner), track_settlements(db, base_url))]
+            scanner.run(), sample_live(db, scanner), track_settlements(db, base_url), track_windows(db))]
         if seconds:
             await asyncio.sleep(seconds)
             for worker in workers:
@@ -318,7 +382,9 @@ async def main():
     try:
         if args.command == "backfill":
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
-                await backfill(db, PublicData(session, base), start, end)
+                api = PublicData(session, base)
+                await backfill_windows(db, api, start, end)
+                await backfill(db, api, start, end)
         elif args.command == "live":
             LOG.info("Recording BTC and ETH to %s", db.path)
             await live(db, base, args.seconds)

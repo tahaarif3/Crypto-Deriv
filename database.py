@@ -1,6 +1,7 @@
 """Transactional SQLite ledger. Prices and P&L are stored in units of $0.0001."""
 
 import asyncio
+import math
 import time
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -26,6 +27,39 @@ CREATE TABLE IF NOT EXISTS markets (
     checked_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS markets_due ON markets(status,close_ts);
+CREATE INDEX IF NOT EXISTS markets_coin_window ON markets(coin,open_ts,close_ts);
+CREATE TABLE IF NOT EXISTS spot_window_inceptions (
+    coin TEXT PRIMARY KEY CHECK(coin IN ('BTC','ETH')),
+    start_ts INTEGER NOT NULL CHECK(start_ts >= 0 AND start_ts % 900 = 0)
+);
+CREATE TABLE IF NOT EXISTS spot_windows (
+    window_start INTEGER NOT NULL CHECK(window_start >= 0 AND window_start % 900 = 0),
+    coin TEXT NOT NULL CHECK(coin IN ('BTC','ETH')),
+    spot_open REAL NOT NULL CHECK(spot_open > 0),
+    spot_high REAL NOT NULL CHECK(spot_high >= spot_open AND spot_high >= spot_close),
+    spot_low REAL NOT NULL CHECK(spot_low > 0 AND spot_low <= spot_open AND spot_low <= spot_close),
+    spot_close REAL NOT NULL CHECK(spot_close > 0),
+    PRIMARY KEY(window_start,coin)
+);
+CREATE INDEX IF NOT EXISTS spot_windows_by_coin ON spot_windows(coin,window_start);
+CREATE VIEW IF NOT EXISTS spot_window_dataset AS
+    SELECT w.window_start, w.window_start + 900 AS window_end, w.coin,
+           w.spot_open, w.spot_high, w.spot_low, w.spot_close,
+           ROUND(w.spot_high - w.spot_open, 8) AS high_minus_open_usd,
+           ROUND(w.spot_low - w.spot_open, 8) AS low_minus_open_usd,
+           CASE WHEN w.spot_close > w.spot_open THEN 'up'
+                WHEN w.spot_close < w.spot_open THEN 'down' ELSE 'flat' END AS spot_direction,
+           m.ticker AS kalshi_ticker, m.strike_usd AS kalshi_strike_usd,
+           CASE WHEN m.status='finalized' THEN m.result END AS kalshi_result,
+           CASE WHEN m.status='finalized' THEN m.settlement_price_usd END AS kalshi_settlement_price_usd
+    FROM spot_windows w LEFT JOIN markets m ON m.ticker = (
+        -- If several tickers match, only a unique non-void contract can supply a label.
+        SELECT CASE WHEN count(*)=1 THEN min(c.ticker)
+                    WHEN count(CASE WHEN c.status NOT IN ('voided','canceled') THEN 1 END)=1
+                    THEN min(CASE WHEN c.status NOT IN ('voided','canceled') THEN c.ticker END) END
+        FROM markets c
+        WHERE c.coin=w.coin AND c.open_ts=w.window_start AND c.close_ts=w.window_start+900
+    );
 CREATE TABLE IF NOT EXISTS snapshots (
     ticker TEXT NOT NULL REFERENCES markets(ticker),
     source TEXT NOT NULL CHECK(source IN ('live_5s','history_1m')),
@@ -137,6 +171,24 @@ def _lotto_key(ticker: str, side: str) -> tuple[str, str]:
     return ticker, side
 
 
+def _window_coin(coin: str) -> str:
+    coin = coin.strip().upper()
+    if coin not in {"BTC", "ETH"}:
+        raise ValueError("Choose BTC or ETH.")
+    return coin
+
+
+def _window_boundary(timestamp: int) -> int:
+    if type(timestamp) is not int or timestamp < 0 or timestamp % 900:
+        raise ValueError("Use a nonnegative UTC quarter-hour boundary in Unix seconds.")
+    return timestamp
+
+
+def _window_range(start_ts: int, end_ts: int) -> None:
+    if _window_boundary(start_ts) > _window_boundary(end_ts):
+        raise ValueError("Window end precedes start.")
+
+
 def _order_fees(size: int, price: Decimal) -> tuple[int, int]:
     return int(100 * order_fee(size, price, False)), int(100 * order_fee(size, price, True))
 
@@ -245,23 +297,113 @@ class Database:
         async with conn.execute(sql, params) as cursor:
             return await cursor.fetchone()
 
+    async def spot_window_inception(self, coin: str, requested_start: int) -> int:
+        """Remember the earliest intended collector window even if the first fetch fails."""
+        coin = _window_coin(coin)
+        _window_boundary(requested_start)
+        async with self._transaction(write=True) as conn:
+            await conn.execute(
+                """INSERT INTO spot_window_inceptions(coin,start_ts)
+                   SELECT :coin,min(start_ts) FROM (
+                       SELECT :start AS start_ts
+                       UNION ALL SELECT min(window_start) FROM spot_windows WHERE coin=:coin
+                       UNION ALL SELECT min(open_ts) FROM markets WHERE coin=:coin
+                            AND open_ts>=0 AND open_ts%900=0 AND close_ts=open_ts+900
+                   ) WHERE TRUE
+                   ON CONFLICT(coin) DO UPDATE SET start_ts=excluded.start_ts
+                   WHERE excluded.start_ts<spot_window_inceptions.start_ts""",
+                {"coin": coin, "start": requested_start},
+            )
+            row = await self._one(conn, "SELECT start_ts FROM spot_window_inceptions WHERE coin=?", (coin,))
+            return row[0]
+
+    async def missing_window_starts(self, coin: str, start_ts: int, end_ts: int) -> list[int]:
+        """Return missing quarter-hours in [start_ts, end_ts) for this Coinbase product."""
+        coin = _window_coin(coin)
+        _window_range(start_ts, end_ts)
+        async with self._transaction() as conn:
+            rows = await conn.execute_fetchall(
+                "SELECT window_start FROM spot_windows WHERE coin=? AND window_start>=? AND window_start<? "
+                "ORDER BY window_start", (coin, start_ts, end_ts),
+            )
+        missing = []
+        next_start = start_ts
+        for row in rows:
+            missing.extend(range(next_start, row[0], 900))
+            next_start = row[0] + 900
+        missing.extend(range(next_start, end_ts, 900))
+        return missing
+
+    async def save_spot_windows(self, coin: str, candles: list[dict]) -> None:
+        """Upsert complete native Coinbase candles. Never synthesize a missing interval."""
+        coin = _window_coin(coin)
+        now = time.time()
+        values = []
+        for candle in candles:
+            start = _window_boundary(candle["window_start"])
+            if start + 900 > now:
+                raise ValueError("Cannot store an unfinished quarter-hour candle.")
+            prices = tuple(float(candle[k]) for k in ("spot_open", "spot_high", "spot_low", "spot_close"))
+            opened, high, low, closed = prices
+            if (not all(math.isfinite(p) and p > 0 for p in prices)
+                    or low > min(opened, closed) or high < max(opened, closed)):
+                raise ValueError("Invalid Coinbase candle OHLC.")
+            values.append((start, coin, *prices))
+        if values:
+            async with self._transaction(write=True) as conn:
+                await conn.executemany(
+                    """INSERT INTO spot_windows(window_start,coin,spot_open,spot_high,spot_low,spot_close)
+                       VALUES(?,?,?,?,?,?) ON CONFLICT(window_start,coin) DO UPDATE SET
+                       spot_open=excluded.spot_open, spot_high=excluded.spot_high,
+                       spot_low=excluded.spot_low, spot_close=excluded.spot_close""", values,
+                )
+
+    async def resolved_market_windows(self, start_ts: int, end_ts: int) -> set[tuple[str, int]]:
+        _window_range(start_ts, end_ts)
+        async with self._transaction() as conn:
+            rows = await conn.execute_fetchall(
+                """SELECT DISTINCT coin,open_ts FROM markets
+                   WHERE open_ts>=? AND open_ts<? AND open_ts%900=0 AND close_ts=open_ts+900
+                     AND (result IS NOT NULL OR status IN ('voided','canceled'))""", (start_ts, end_ts),
+            )
+        return {(r["coin"], r["open_ts"]) for r in rows}
+
+    async def spot_market_gaps(self, start_ts: int, end_ts: int, limit: int = 96) -> list[int]:
+        """Oldest stored spot windows lacking a terminal Kalshi contract for the same coin."""
+        _window_range(start_ts, end_ts)
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Window gap limit must be a positive integer.")
+        async with self._transaction() as conn:
+            rows = await conn.execute_fetchall(
+                """SELECT DISTINCT w.window_start FROM spot_windows w
+                   WHERE w.window_start>=? AND w.window_start<? AND NOT EXISTS (
+                       SELECT 1 FROM markets m WHERE m.coin=w.coin AND m.open_ts=w.window_start
+                       AND m.close_ts=w.window_start+900
+                       AND (m.result IS NOT NULL OR m.status IN ('voided','canceled'))
+                   ) ORDER BY w.window_start LIMIT ?""", (start_ts, end_ts, limit),
+            )
+        return [row[0] for row in rows]
+
     async def save_dataset(self, markets: list[dict], snapshots: list[dict]) -> None:
         """Atomically import a batch. A live observation cannot overwrite a finalized result."""
         async with self._transaction(write=True) as conn:
             await conn.executemany(
                 """INSERT INTO markets(ticker,coin,open_ts,close_ts,strike_usd,strike_type,status,
                        result,settlement_price_usd,settled_at,checked_at)
-                   VALUES(:ticker,:coin,:open_ts,:close_ts,:strike_usd,:strike_type,:status,
-                       :result,:settlement_price_usd,:settled_at,:checked_at)
+                   VALUES(:ticker,:coin,:open_ts,:close_ts,:strike_usd,:strike_type,:status,:result,
+                       CASE WHEN :status='finalized' THEN :settlement_price_usd END,
+                       CASE WHEN :status='finalized' THEN :settled_at END,:checked_at)
                    ON CONFLICT(ticker) DO UPDATE SET
                        strike_usd=coalesce(excluded.strike_usd,markets.strike_usd),
                        strike_type=coalesce(excluded.strike_type,markets.strike_type),
-                       status=excluded.status, result=excluded.result,
-                       settlement_price_usd=coalesce(excluded.settlement_price_usd,markets.settlement_price_usd),
-                       settled_at=coalesce(excluded.settled_at,markets.settled_at),
+                       status=excluded.status, result=coalesce(excluded.result,markets.result),
+                       settlement_price_usd=coalesce(excluded.settlement_price_usd,
+                           CASE WHEN markets.status='finalized' THEN markets.settlement_price_usd END),
+                       settled_at=coalesce(excluded.settled_at,
+                           CASE WHEN markets.status='finalized' THEN markets.settled_at END),
                        checked_at=excluded.checked_at
-                   WHERE markets.status!='finalized' OR
-                         (excluded.status='finalized' AND excluded.result IS NOT NULL)""", markets)
+                   WHERE markets.status NOT IN ('finalized','voided','canceled')
+                         OR excluded.status='finalized' OR excluded.status=markets.status""", markets)
             if snapshots:
                 await conn.executemany(
                     """INSERT INTO snapshots VALUES(
@@ -288,8 +430,10 @@ class Database:
         async with self._transaction(write=True) as conn:
             rows = await conn.execute_fetchall(
                 """SELECT ticker,coin,open_ts,close_ts FROM markets
-                   WHERE close_ts<=? AND status NOT IN ('finalized','voided','canceled')
-                   ORDER BY checked_at LIMIT 20""", (now,))
+                   WHERE close_ts<=? AND (status NOT IN ('finalized','voided','canceled') OR
+                         (status='finalized' AND (result IS NULL OR settlement_price_usd IS NULL)
+                          AND checked_at<=?-min(86400,max(30,(?-close_ts)/2))))
+                   ORDER BY checked_at, ticker LIMIT 20""", (now, now, now))
             await conn.executemany("UPDATE markets SET checked_at=? WHERE ticker=?",
                                    [(now, row["ticker"]) for row in rows])
             return rows

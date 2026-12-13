@@ -64,7 +64,17 @@ Run commands from the repo root with the installed virtual environment. On Windo
 
 ### Dataset
 
-The database keeps two tables for modeling. Prices of the underlying asset are in USD and contract quotes are in cents. These tables do not change the manual journal.
+Use **`/dataset` in Discord** to download the last 24 hours as a private CSV. Select `days` to export 1–30 days. Each completed UTC quarter-hour contributes one BTC row and one ETH row when Coinbase has published both candles (192 rows per full day). Collection runs even when no alert fires.
+
+Each row gives the start and end time, USD open, high, low and close, the high and low relative to the open, and the close direction (`up`, `down` or `flat`). The open and close are the first and last Coinbase trades in the interval. The Kalshi ticker, strike, official YES/NO result and expiration value are separate columns. Unavailable values stay blank. A finalized contract can settle differently from the Coinbase move. [Coinbase product candles](https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-product-candles) · [Kalshi market fields](https://docs.kalshi.com/api-reference/market/get-markets)
+
+On first startup the recorder requests the last 24 hours of completed candles. It saves its coverage start in SQLite and checks for missing intervals after restarts. For a CSV of the full recorded history, run the following from the repository with the collector's `DATABASE_PATH`. The export reads the `spot_window_dataset` view and includes only public market data.
+
+```bash
+.venv/bin/python -m ml.export_windows > crypto-15min-windows.csv
+```
+
+The same database also holds the underlying observations. Spot prices are in USD and contract quotes are in cents.
 
 - `markets` stores each ticker, coin, window, strike and status. A background task checks closed contracts every 30 seconds. Only finalized Kalshi YES/NO results are labels. The official expiration value is stored separately from Coinbase spot. Unresolved contracts are checked again after restart.
 - `snapshots` stores one row per ticker, source and time bucket. `live_5s` samples the latest Coinbase ticker and Kalshi book every five seconds. It includes the latest trade size and side, rolling 24h Coinbase volume, spot bid/ask, contract bids/asks, spread, best bid depths, cumulative market volume and open interest when supplied. Missing active contracts leave gaps. The recorder flags stale inputs, missing prices and invalid quotes in `quality`.
@@ -149,6 +159,7 @@ The six shared modules are [bot.py](bot.py) for startup and Discord commands, [m
 | `/scan` | Current BTC and ETH markets, quotes, depth, and the qualifying **fade** setup or rejection reasons. |
 | `/lotto` | Private preview in the lotto channel. Shows which breakout gates pass or why each coin is waiting. |
 | `/status` | Feed and bot health, alert settings and ML collection settings. |
+| `/dataset` | Private CSV of the last 1–30 days of completed BTC and ETH windows, price ranges and settlement results. |
 | `/log` | Record an actual or paper fill. Supply the coin, side, full-contract quantity, and entry price in cents. Add a sale price or settlement outcome to log an already completed position. |
 | `/history` | Recent trades and their IDs, including open and partially closed positions. Set `limit` to change the row count. |
 | `/pnl` | Validation progress toward 100 completed trades and results under the recorded, standard, and Gold fee tiers. |

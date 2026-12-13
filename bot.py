@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 from datetime import UTC, datetime
 from typing import Literal
@@ -17,6 +18,8 @@ from database import Database
 from fees import fill_price
 from market import COINS, ET, MarketScanner, Snapshot, completed_samples
 from ml.collect import sample_live, track_settlements
+from ml.export_windows import export_windows
+from ml.windows import track_windows
 from strategies import fade, lotto
 
 LOG = logging.getLogger("crypto_scanner.discord")
@@ -170,10 +173,10 @@ class ScannerBot(discord.Client):
         await self.tree.sync()
         self.workers.append(asyncio.create_task(self.scan_forever(), name="market-feeds"))
         if self.config.ml_collection_enabled:
-            # Both workers use the same SQLite journal and feed cache as the strategies.
             self.workers.append(asyncio.create_task(sample_live(self.db, self.scanner), name="ml-snapshots"))
             self.workers.append(asyncio.create_task(
                 track_settlements(self.db, self.config.kalshi_base_url), name="ml-settlements"))
+            self.workers.append(asyncio.create_task(track_windows(self.db), name="spot-windows"))
         for strategy in self.strategies:
             for worker in strategy.workers():
                 self.workers.append(asyncio.create_task(worker, name=f"{strategy.name}-{worker.__name__}"))
@@ -222,6 +225,20 @@ def register_commands(bot: ScannerBot) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         await interaction.followup.send(embed=await bot.fade.scan_embed(), ephemeral=True)
 
+    @bot.tree.command(description="Download completed BTC and ETH 15-minute windows as a private CSV.")
+    @app_commands.describe(days="Days to include, from 1 to 30 (default 1)")
+    async def dataset(interaction: discord.Interaction, days: app_commands.Range[int, 1, 30] = 1):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        with io.StringIO(newline="") as output:
+            count = await asyncio.to_thread(export_windows, bot.db.path, output, days)
+            if not count:
+                await private(interaction, "No completed windows have been recorded for those dates yet.")
+                return
+            with io.BytesIO(output.getvalue().encode("utf-8")) as data:
+                await interaction.followup.send(f"{count} of {192 * days} possible BTC and ETH rows. Times are UTC.",
+                                                file=discord.File(data, filename="crypto-15min-windows.csv"),
+                                                ephemeral=True)
+
     @bot.tree.command(description="Show market feed health, alert delivery and active fee assumptions.")
     async def status(interaction: discord.Interaction):
         snap = bot.fade.snapshot()
@@ -263,7 +280,7 @@ def register_commands(bot: ScannerBot) -> None:
         else:
             lotto_status = "Disabled · set a dedicated lotto channel ID to enable."
         embed.add_field(name="Lotto alerts", value=lotto_status, inline=False)
-        embed.add_field(name="ML collection", value="5s snapshots and settlements"
+        embed.add_field(name="ML collection", value="5s snapshots, 15-minute OHLC and Kalshi settlements · /dataset"
                         if bot.config.ml_collection_enabled else "Disabled", inline=False)
         tier = "Gold" if bot.config.gold else "standard"
         embed.add_field(name="Journal", value=f"Manual fills · {tier} fee model", inline=False)

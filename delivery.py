@@ -142,7 +142,8 @@ class ScalpDelivery:
             return None
         latest = scalp.assess(client.scanner.snapshot(now), proposed.coin, now, client.strategy.max_risk_usd).signal
         if latest and all(getattr(latest, k) == getattr(proposed, k) for k in (
-            "ticker", "window_close", "mode", "side", "bid_cents", "ask_cents", "maker", "sweep", "split"
+            "ticker", "window_close", "mode", "side", "bid_cents", "ask_cents", "maker", "sweep", "split",
+            "risk_cap_usd",
         )):
             return latest
         return None
@@ -174,7 +175,7 @@ class ScalpDelivery:
                 mark_ambiguous=lambda: db.mark_ambiguous(alert_id),
             )
             if message is not None:
-                await db.mark_sent(alert_id, message.id)
+                await db.mark_sent(alert_id, message.id, now=message.created_at.timestamp())
                 LOG.info("Delivered %s %s alert #%d", signal.ticker, signal.mode, alert_id)
         finally:
             # The single persistent handler also serves recovered and restarted alerts.

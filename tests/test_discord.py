@@ -68,7 +68,7 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
         self.route.permissions_for.return_value = discord.Permissions.all()
         self.bot.get_channel = Mock(return_value=self.route)
         self.channel = Mock()
-        self.channel.send = AsyncMock(return_value=SimpleNamespace(id=982))
+        self.channel.send = AsyncMock(return_value=SimpleNamespace(id=982, created_at=self.now))
         self.bot.get_partial_messageable = Mock(return_value=self.channel)
 
     async def test_delivery_cooldown_and_journal_buttons_after_restart(self):
@@ -78,7 +78,7 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
         async def send_message(*args, view, **kwargs):
             # Messageable.send registers message-bound callbacks after a successful POST.
             self.bot._connection.store_view(view, 982)
-            return SimpleNamespace(id=982)
+            return SimpleNamespace(id=982, created_at=self.now)
 
         self.channel.send.side_effect = send_message
         preview = await self.bot.scalp.scan_embed()
@@ -90,6 +90,7 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args, ("<@2>",))
         embed = kwargs["embed"]
         self.assertIn("[FLIP] ETH Yes", embed.title)
+        self.assertEqual((await self.bot.db.alert_for_message(982))["sent_at"], self.now.timestamp())
         self.assertTrue(kwargs["view"].is_finished())
         self.assertIn("suppressed", (await self.bot.scalp.scan_embed()).fields[1].value)
 
@@ -208,7 +209,7 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
                                                  "FLIP", now=now - 600)
             await self.bot.db.mark_sent(aid, aid, now=now - 590)
         self.bot.scanner.snapshot.return_value = live_snapshot(self.now, "BTC", "ETH", "SOL", "XRP")
-        self.channel.send.side_effect = [SimpleNamespace(id=111), SimpleNamespace(id=112)]
+        self.channel.send.side_effect = [SimpleNamespace(id=i, created_at=self.now) for i in (111, 112)]
         await self.bot.scalp.process()
         self.assertEqual([call.kwargs["embed"].title.split()[1] for call in self.channel.send.await_args_list],
                          ["SOL", "XRP"])

@@ -64,8 +64,8 @@ class Strategy:
     def __post_init__(self) -> None:
         if not 42 <= self.entry_min_cents <= self.entry_max_cents <= 52:
             raise ValueError("Near-ATM entry bounds must satisfy 42 ≤ minimum ≤ maximum ≤ 52 cents")
-        if not 18 <= self.arm_min_cents <= self.arm_max_cents <= 34:
-            raise ValueError("Arming bounds must satisfy 18 ≤ minimum ≤ maximum ≤ 34 cents")
+        if not 18 <= self.arm_min_cents <= self.arm_max_cents <= 40:
+            raise ValueError("Arming bounds must satisfy 18 ≤ minimum ≤ maximum ≤ 40 cents")
         if not 0 < self.max_risk_usd <= Decimal("2.50"):
             raise ValueError("max_risk_usd must be positive and at most $2.50")
         if not 1 <= self.min_divergence_cents <= 99:

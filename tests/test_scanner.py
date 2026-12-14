@@ -19,7 +19,7 @@ from market import (
     active_market,
     parse_orderbook,
 )
-from strategies.fade import FadeSnapshot as Snapshot, FadeTracker, advance_arms, evaluate, theta_rejection
+from strategies.fade import FadeSnapshot as Snapshot, FadeTracker, advance_arms, assess, evaluate, theta_rejection
 
 NOW = datetime(2026, 1, 15, 17, 35, tzinfo=UTC)
 OPEN = NOW - timedelta(minutes=5)
@@ -103,6 +103,31 @@ def trigger_snapshot(side="Down", remaining=600):
 
 
 class StrategyTest(unittest.TestCase):
+    def test_wider_eth_arm_still_requires_a_later_42_cent_entry(self):
+        settings = Strategy(arm_max_cents=39, eth_overextended_pct=D("0.035"))
+        arm_time = NOW - timedelta(seconds=20)
+        early = change_market(snapshot(), "ETH", book=Book(D(60), D(38)))
+        early = change_market(early, "BTC", book=Book(D(47), D(52)))
+        early = replace(early, polled_at=arm_time,
+                        spots={"ETH": Spot(D("1000.35"), arm_time), "BTC": Spot(D(9999), arm_time)})
+        self.assertFalse(advance_arms(early, Strategy(), arm_time))
+        arms = advance_arms(early, settings, arm_time)
+        arm = arms[(early.markets["ETH"].ticker, "Down")]
+        self.assertEqual((arm.price_cents, arm.target_delta, arm.gap_cents), (39, D("0.035"), 13))
+        self.assertIsNone(assess(replace(early, arms=arms), settings, False, arm_time).plan)
+
+        later = replace(trigger_snapshot(), arms=arms)
+        for price, eligible in ((D(39), False), (D("41.99"), False), (D(42), True)):
+            with self.subTest(entry=price):
+                book = Book(99 - price, price, D(7), D(9))  # A 1¢ spread leaves the passive limit at the bid.
+                result = assess(change_market(later, "ETH", book=book), settings, False, NOW)
+                if eligible:
+                    self.assertEqual(result.evaluation.signal.arm, arm)
+                    self.assertEqual(result.plan.entry_cents, price)
+                else:
+                    self.assertIsNone(result.evaluation.signal)
+                    self.assertIsNone(result.plan)
+
     def test_cheap_quote_arms_but_never_fires(self):
         snap = snapshot()
         arms = advance_arms(snap, Strategy(), NOW)

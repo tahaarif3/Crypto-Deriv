@@ -188,6 +188,8 @@ Each implied ask is 100¢ minus the opposite side’s highest bid. Depth is meas
 
 `/config` can tighten the entry band within 42–52¢. `min_divergence_cents` applies at arming. The current gap may shrink as the target recovers. Old 18–34¢ entry overrides in SQLite and old environment files become arming bounds on startup. The original environment defaults of 3¢ spread and 390 seconds remaining upgrade to 2¢ and 240 seconds, respectively. Percent settings are in percentage points, so `0.045` means 0.045%. See [.env.example](.env.example).
 
+To watch more potential fades, set `ARM_MAX_CENTS=39` and `ETH_OVEREXTENDED_PCT=0.035` in the bot’s environment and restart it. This lets either coin arm at 24–39¢ with the default lower bound, and lets ETH arm after a 0.035% move from strike. A ping still requires a later poll in the 42–52¢ entry zone with momentum, anchor confirmation, sufficient exit depth and positive modeled value after fees.
+
 The bot reserves each alert in SQLite before contacting Discord. A confirmed rejection allows a retry while the setup still qualifies. An ambiguous delivery timeout keeps the reservation, so an interrupted send can cost one alert. Old alert buttons continue to work after restart.
 
 ## Late-window pin-to-breakout

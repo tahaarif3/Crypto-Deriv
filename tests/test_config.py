@@ -73,6 +73,28 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual((strategy.entry_min_cents, strategy.entry_max_cents), (42, 52))
             self.assertEqual((strategy.min_remaining_seconds, strategy.max_spread_cents), (240, 2))
 
+    def test_extended_arm_limit_requires_an_explicit_observation_setting(self):
+        env = {
+            "DISCORD_BOT_TOKEN": "test", "DISCORD_USER_ID": "1", "DISCORD_ALERT_CHANNEL_ID": "2",
+            "DATABASE_PATH": ":memory:", "ENTRY_MIN_CENTS": "24", "ENTRY_MAX_CENTS": "33",
+        }
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True):
+            path = Path(tmp) / "unused.env"
+            self.assertEqual(load_config(path).strategy.arm_max_cents, 33)
+            for limit in (39, 40):
+                with self.subTest(limit=limit):
+                    os.environ["ARM_MAX_CENTS"] = str(limit)
+                    strategy = load_config(path).strategy
+                    self.assertEqual((strategy.arm_min_cents, strategy.arm_max_cents), (24, limit))
+                    self.assertEqual((strategy.entry_min_cents, strategy.entry_max_cents), (42, 52))
+            os.environ["ARM_MAX_CENTS"] = "41"
+            with self.assertRaisesRegex(ValueError, "Arming bounds"):
+                load_config(path)
+            del os.environ["ARM_MAX_CENTS"]
+            os.environ["ENTRY_MAX_CENTS"] = "39"
+            with self.assertRaisesRegex(ValueError, "Near-ATM entry bounds"):
+                load_config(path)
+
 
 class SavedStrategyTests(unittest.IsolatedAsyncioTestCase):
     async def test_migrate_and_then_edit_only_one_entry_bound(self):

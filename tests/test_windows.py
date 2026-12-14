@@ -69,16 +69,16 @@ class WindowsTests(unittest.IsolatedAsyncioTestCase):
         db, api = MemoryWindows(), CandleFeed()
         left = END - windows.PAGE_SECONDS - 2 * STEP
         api.missing.add(("BTC", left + STEP))
-        with patch("ml.windows.asyncio.sleep", new=AsyncMock()), self.assertLogs("ml.windows", "WARNING"):
+        with self.assertLogs("ml.windows", "WARNING"):
             added = await windows.backfill_windows(db, api, left, END)
-        self.assertEqual(added, {"BTC": 289, "ETH": 290})
+        self.assertEqual(added, {"BTC": 289, "ETH": 290, "SOL": 290, "XRP": 290})
         self.assertTrue(all(granularity == 900 and lo < hi <= END and hi - lo <= windows.PAGE_SECONDS
                             for _, granularity, lo, hi in api.requests))
         self.assertFalse(any(stamp >= END or stamp < left for _, stamp in db.rows))
         self.assertEqual(db.inception, dict.fromkeys(DATASET_COINS, left))
         api.missing.clear()
         api.requests.clear()
-        self.assertEqual(await windows.backfill_windows(db, api, left, END), {"BTC": 1, "ETH": 0})
+        self.assertEqual(await windows.backfill_windows(db, api, left, END), {"BTC": 1, "ETH": 0, "SOL": 0, "XRP": 0})
         self.assertEqual(api.requests, [("BTC", 900, left + STEP, left + 2 * STEP)])
         api.requests.clear()
         self.assertEqual(await windows.backfill_windows(db, api, left, END), dict.fromkeys(DATASET_COINS, 0))
@@ -94,7 +94,7 @@ class WindowsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TimeoutError):
                 await windows.backfill_windows(db, api, END - 2 * STEP, END)
         self.assertEqual(db.inception["BTC"], END - 2 * STEP)
-        self.assertEqual(set(db.rows), {("ETH", END - STEP), ("ETH", END - 2 * STEP)})
+        self.assertEqual(set(db.rows), {(coin, END - i * STEP) for coin in ("ETH", "SOL", "XRP") for i in (1, 2)})
 
     async def test_worker_bootstraps_24h_after_grace_and_schedules_next_quarter(self):
         db, api = MemoryWindows(), CandleFeed()
@@ -129,11 +129,11 @@ class WindowsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(("ETH", first), db.rows)
         self.assertIn(("ETH", first + windows.PAGE_SECONDS), db.rows)
 
-    async def test_live_entrypoint_saves_eth_while_btc_request_is_blocked(self):
+    async def test_live_entrypoint_saves_three_coins_while_btc_request_is_blocked(self):
         db = Database(":memory:")
         await db.open()
         self.addAsyncCleanup(db.close)
-        started, eth_written = asyncio.Event(), asyncio.Event()
+        started, written = asyncio.Event(), {coin: asyncio.Event() for coin in ("ETH", "SOL", "XRP")}
         feed = CandleFeed()
         fetch = feed.get
 
@@ -146,16 +146,16 @@ class WindowsTests(unittest.IsolatedAsyncioTestCase):
         save = db.save_spot_windows
         async def observe_save(coin, candles):
             await save(coin, candles)
-            if coin == "ETH":
-                eth_written.set()
+            written[coin].set()
 
         feed.get = get
         with (patch("ml.collect.PublicData", return_value=feed), patch.object(db, "save_spot_windows", observe_save),
               patch("ml.windows.time.time", return_value=END + 30)):
             running = asyncio.create_task(windows.track_windows(db))
             try:
-                await asyncio.wait_for(asyncio.gather(started.wait(), eth_written.wait()), 3)
-                self.assertEqual(await db.missing_window_starts("ETH", END - windows.DAY, END), [])
+                await asyncio.wait_for(asyncio.gather(started.wait(), *(saved.wait() for saved in written.values())), 3)
+                for coin in written:
+                    self.assertEqual(await db.missing_window_starts(coin, END - windows.DAY, END), [])
                 self.assertEqual(await db.missing_window_starts("BTC", END - STEP, END), [END - STEP])
                 async with db._transaction() as conn:
                     row = (await conn.execute_fetchall("SELECT * FROM spot_window_dataset WHERE coin='ETH' LIMIT 1"))[0]

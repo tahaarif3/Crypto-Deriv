@@ -1,13 +1,15 @@
+import asyncio
 import os
 import unittest
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal as D
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from config import collection_config, load_config
 from database import Database
-from market import Book, Market, Snapshot, Spot
+from market import DATASET_COINS, Book, Market, Snapshot, Spot
 from ml.collect import PublicData, backfill, contract, history_rows, live_rows, settle_due
 
 START = 1797192900
@@ -49,18 +51,30 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
             os.environ["ML_COLLECTION_ENABLED"] = "off"
             self.assertFalse(load_config("absent.env").ml_collection_enabled)
 
-    def test_four_asset_feed_preserves_original_ticker_dataset(self):
+    async def test_four_asset_feed_records_ticker_fields_and_directional_spot_metrics(self):
         snap = snapshot()
         markets = {coin: replace(snap.markets["BTC"], coin=coin, ticker=f"KX{coin}15M-X",
                                  book_time=dt(START + 298)) for coin in ("BTC", "ETH", "SOL", "XRP")}
         raw_spots = {coin: Spot(D(1), dt(START + 300)) for coin in markets}
-        expanded = replace(snap, markets=markets, spots=raw_spots, dataset_spots=snap.spots, polled_at=dt(START + 300))
+        tickers = {**snap.spots,
+                   "SOL": replace(snap.spots["BTC"], price=D("100.12"), volume_24h=D("543.21")),
+                   "XRP": replace(snap.spots["BTC"], price=D("1.01234"), size=D("3.5"), side="buy")}
+        expanded = replace(snap, markets=markets, spots=raw_spots, dataset_spots=tickers,
+                           polled_at=dt(START + 300), range_60s={"XRP": D(".0006"), "SOL": D(0)},
+                           velocity_30s={"XRP": D("-.0002"), "SOL": D(0)})
         contracts, samples = live_rows(expanded, START + 300)
-        self.assertEqual([m["coin"] for m in contracts], ["BTC", "ETH"])
-        btc, eth = samples
+        self.assertEqual([m["coin"] for m in contracts], ["BTC", "ETH", "SOL", "XRP"])
+        await self.db.save_dataset(contracts, samples)
+        btc, eth, sol, xrp = await self.query("SELECT * FROM snapshots ORDER BY ticker")
         self.assertEqual((btc["spot_usd"], btc["spot_volume_24h"], btc["book_ts"]), (50002.03, 100, START + 298))
+        self.assertIsNone(btc["spot_change_30s_usd"])
+        self.assertIsNone(btc["spot_range_60s_usd"])
         self.assertIsNone(eth["spot_usd"])
         self.assertIn("missing_spot", eth["quality"])
+        self.assertEqual((sol["spot_usd"], sol["spot_volume_24h"], sol["spot_range_60s_usd"],
+                          sol["spot_change_30s_usd"]), (100.12, 543.21, 0, 0))
+        self.assertEqual((xrp["spot_usd"], xrp["last_size"], xrp["trade_side"], xrp["spot_range_60s_usd"],
+                          xrp["spot_change_30s_usd"]), (1.01234, 3.5, "buy", .0006, -.0002))
 
     async def test_live_data_numeric_fields_and_bucket_deduplication(self):
         for offset in (300.02, 302, 305):
@@ -101,6 +115,39 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             contract(listing(coin="ETH"), "BTC")
 
+    async def test_all_four_settlements_store_own_finalized_results(self):
+        await self.db.save_dataset([contract(listing(coin, "closed"), coin) for coin in DATASET_COINS], [])
+        api = PublicData(None, "unused")
+
+        async def get(path):
+            coin = path.removeprefix("/markets/KX")[:3]
+            result = "no" if coin in ("BTC", "SOL") else "yes"
+            return {"market": listing(coin, result=result)}
+
+        api.get = get
+        await settle_due(self.db, api, END + 15)
+        results = {row["coin"]: row["result"] for row in await self.query("SELECT coin,result FROM markets")}
+        self.assertEqual(results, {"BTC": "no", "ETH": "yes", "SOL": "no", "XRP": "yes"})
+        self.assertEqual(await self.db.pending_markets(END + 60), [])
+
+    async def test_collector_spaces_all_coin_requests_while_first_response_is_blocked(self):
+        times = []
+        release = asyncio.Event()
+
+        @asynccontextmanager
+        async def get(url, **params):
+            times.append(asyncio.get_running_loop().time())
+            if len(times) == 4:
+                release.set()
+            await release.wait()
+            yield Mock(status=200, json=AsyncMock(return_value={}))
+
+        api = PublicData(Mock(get=get), "unused")
+        with patch("ml.collect.REQUEST_INTERVAL", .01):
+            async with asyncio.timeout(2):
+                await asyncio.gather(*(api.get("/markets", series_ticker=coin) for coin in DATASET_COINS))
+        self.assertTrue(all(b - a >= .009 for a, b in zip(times, times[1:])))
+
     async def test_candle_alignment_archive_format_and_repair(self):
         m = contract(listing(), "BTC")
         bars = [
@@ -117,6 +164,8 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 15)
         self.assertEqual(rows[0]["observed_at"], START + 60)
         self.assertEqual((rows[0]["spot_usd"], rows[0]["yes_bid_cents"], rows[0]["open_interest"]), (4, 45.1, 80.3))
+        self.assertIsNone(rows[0]["spot_change_30s_usd"])
+        self.assertIsNone(rows[0]["spot_range_60s_usd"])
         self.assertEqual((rows[1]["spot_usd"], rows[1]["yes_bid_cents"], rows[1]["market_volume_1m"]), (5, 51, 1.25))
         self.assertEqual(rows[2]["quality"], "missing_spot,missing_book")
         self.assertIsNone(rows[2]["spot_usd"])
@@ -141,18 +190,24 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         await self.db.save_dataset(*live_rows(snapshot(), START + 300))
         await backfill(self.db, api, START, END)
         stats = await self.db.dataset_stats()
-        self.assertEqual((stats["contracts"], stats["labeled"]), (2, 2))
-        self.assertEqual(sum(row["samples"] for row in stats["coverage"]), 31)
+        self.assertEqual((stats["contracts"], stats["labeled"]), (4, 4))
+        self.assertEqual(sum(row["samples"] for row in stats["coverage"]), 61)
+        self.assertEqual({row["coin"] for row in stats["coverage"]}, {"BTC", "ETH", "SOL", "XRP"})
 
-    async def test_five_minute_coverage_requires_both_labels_and_aligned_quotes(self):
-        for coin in ("BTC", "ETH"):
+    async def test_five_minute_coverage_distinguishes_legacy_pair_and_all_four(self):
+        for coin in DATASET_COINS:
             m = contract(listing(coin, status="closed"), coin)
             candle = {"end_period_ts": START + 300, "yes_bid": {"close": "0.50"},
                       "yes_ask": {"close": "0.51"}}
             prices = {START + 240: [START + 240, 1, 4, 2, 3, 1]}
             await self.db.save_dataset([m], history_rows(m, [candle], prices))
-            self.assertEqual((await self.db.dataset_stats())["paired_history_at_5m"], 0)
+            stats = await self.db.dataset_stats()
+            self.assertEqual(stats["paired_history_at_5m"], int(coin in ("SOL", "XRP")))
+            self.assertEqual(stats["all_assets_history_at_5m"], 0)
             await self.db.save_dataset([contract(listing(coin), coin)], [])
+            if coin == "ETH":
+                self.assertEqual((await self.db.dataset_stats())["missing_contract_slots"], 2)
         stats = await self.db.dataset_stats()
         self.assertEqual(stats["paired_history_at_5m"], 1)
+        self.assertEqual(stats["all_assets_history_at_5m"], 1)
         self.assertEqual(stats["missing_contract_slots"], 0)

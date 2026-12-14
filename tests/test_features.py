@@ -4,10 +4,12 @@ import sqlite3
 import tempfile
 import unittest
 from collections import Counter
+from contextlib import chdir
 from pathlib import Path
+from unittest.mock import patch
 
 from database import SCHEMA
-from ml.features import FEATURE_COLUMNS, HISTORY, LIVE, examples, export
+from ml.features import FEATURE_COLUMNS, HISTORY, LIVE, examples, export, main
 
 
 START = 1797192900
@@ -24,10 +26,10 @@ class FeatureTests(unittest.TestCase):
         self.db.executescript(SCHEMA)
         self.add_pair(START)
 
-    def add_pair(self, start):
+    def add_pair(self, start, pair=("BTC", "ETH")):
         for coin, prices, outcome in (
-            ("BTC", (100, 99, 102, 100, 104, 999), "yes"),
-            ("ETH", (100, 101, 98, 100, 96, 888), "no"),
+            (pair[0], (100, 99, 102, 100, 104, 999), "yes"),
+            (pair[1], (100, 101, 98, 100, 96, 888), "no"),
         ):
             ticker = f"{coin}-{start}"
             self.db.execute("""INSERT INTO markets(ticker,coin,open_ts,close_ts,strike_usd,strike_type,
@@ -35,7 +37,7 @@ class FeatureTests(unittest.TestCase):
                             (ticker, coin, start, start + 900, outcome, start + 910))
             for i, price in enumerate(prices, 1):
                 end = start + 60 * i
-                bid = (50 if coin == "BTC" else 40) + i
+                bid = (50 if coin == pair[0] else 40) + i
                 for source in (HISTORY, LIVE):
                     at = end if source == HISTORY else end - 4.95
                     self.db.execute("""INSERT INTO snapshots(ticker,source,bucket_ts,observed_at,seconds_remaining,
@@ -62,6 +64,31 @@ class FeatureTests(unittest.TestCase):
         for historical, live in zip((btc, eth), examples(self.db, LIVE), strict=True):
             for field in FEATURE_COLUMNS:
                 self.assertEqual(historical[field], live[field])
+
+    def test_custom_pair_and_isolated_default(self):
+        initial = list(examples(self.db))
+        self.add_pair(START, ("SOL", "XRP"))
+        self.add_pair(START + 900, ("SOL", "XRP"))
+        self.assertEqual(list(examples(self.db)), initial)
+        sol, eth = examples(self.db, LIVE, pair=("SOL", "ETH"))
+        self.assertEqual((sol["coin"], eth["coin"]), ("SOL", "ETH"))
+        self.assertEqual((sol["is_eth"], eth["is_eth"]), (0, 1))
+        self.assertAlmostEqual(sol["peer_return_1m_bps"], -400)
+        with chdir(self.path.parent), patch("builtins.print"), patch("sys.argv", [
+            "ml.features", "--database", str(self.path), "--pair", "sol", "xrp",
+        ]):
+            main()
+            with Path("Private/features_history_1m_sol_xrp.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+        self.assertEqual([r["coin"] for r in rows], ["SOL", "XRP"] * 2)
+        self.assertEqual([r["is_xrp"] for r in rows], ["0", "1"] * 2)
+        self.assertNotIn("is_eth", rows[0])
+        self.assertEqual(tuple(rows[0])[6:-1], FEATURE_COLUMNS[1:])
+
+    def test_reject_invalid_pairs(self):
+        for pair in (("BTC", "BTC"), ("BTC", "DOGE"), ("ETH",)):
+            with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, "distinct assets"):
+                list(examples(self.db, pair=pair))
 
     def test_later_prices_and_outcomes_cannot_change_features(self):
         initial = list(examples(self.db))

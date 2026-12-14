@@ -1,4 +1,4 @@
-"""Build paired BTC/ETH features as of minute five, without changing the collector DB."""
+"""Build paired features as of minute five, without changing the collector DB."""
 
 import argparse
 import csv
@@ -16,6 +16,7 @@ from market import DATASET_COINS, MAX_BOOK_AGE_SECONDS, MAX_SPOT_AGE_SECONDS, SA
 
 HISTORY = "history_1m"
 LIVE = "live_5s"
+DEFAULT_PAIR = ("BTC", "ETH")
 CHECKPOINTS = (60, 120, 180, 240, 300)
 META = ("open_ts", "asof_ts", "coin", "ticker", "source")
 FEATURE_COLUMNS = (
@@ -27,6 +28,13 @@ FEATURE_COLUMNS = (
     "peer_distance_bps", "peer_return_1m_bps", "return_gap_3m_bps",
     "same_side", "return_correlation", "yes_mid_gap",
 )
+
+
+def feature_columns(pair=DEFAULT_PAIR):
+    """Use the second asset as the binary indicator, retaining the BTC/ETH schema."""
+    if len(pair) != 2 or pair[0] == pair[1] or not set(pair).issubset(DATASET_COINS):
+        raise ValueError(f"Choose two distinct assets from {', '.join(DATASET_COINS)}")
+    return (f"is_{pair[1].lower()}", *FEATURE_COLUMNS[1:])
 
 
 def checkpoint_rows(rows, start, source):
@@ -94,32 +102,34 @@ def coin_features(rows, source):
     return features, returns, above[-1]
 
 
-def paired_features(start, checkpoints, source):
+def paired_features(start, checkpoints, source, pair=DEFAULT_PAIR):
     """Only same-window, same-source observations enter the model inputs."""
-    values = {coin: coin_features(checkpoints[coin], source) for coin in DATASET_COINS}
-    btc, eth = (values[coin][1] for coin in DATASET_COINS)
-    corr = statistics.correlation(btc, eth) if len(set(btc)) > 1 and len(set(eth)) > 1 else 0.0
+    columns = feature_columns(pair)
+    values = {coin: coin_features(checkpoints[coin], source) for coin in pair}
+    left, right = (values[coin][1] for coin in pair)
+    corr = statistics.correlation(left, right) if len(set(left)) > 1 and len(set(right)) > 1 else 0.0
     asof = start + CHECKPOINTS[-1]
     phase = math.tau * (asof % 86400) / 86400
     result = {}
-    for coin, peer in (("BTC", "ETH"), ("ETH", "BTC")):
+    for coin, peer in (pair, pair[::-1]):
         own, _, side = values[coin]
         other, _, peer_side = values[peer]
         result[coin] = dict(
-            is_eth=int(coin == "ETH"), utc_sin=math.sin(phase), utc_cos=math.cos(phase),
+            {columns[0]: int(coin == pair[1])}, utc_sin=math.sin(phase), utc_cos=math.cos(phase),
             weekend=int(datetime.fromtimestamp(asof, UTC).weekday() >= 5), **own,
             peer_distance_bps=other["distance_bps"], peer_return_1m_bps=other["return_1m_bps"],
             return_gap_3m_bps=own["return_3m_bps"] - other["return_3m_bps"],
             same_side=int(side == peer_side), return_correlation=corr,
             yes_mid_gap=round(own["yes_mid"] - other["yes_mid"], 8),
         )
-        if not all(math.isfinite(result[coin][name]) for name in FEATURE_COLUMNS):
+        if not all(math.isfinite(result[coin][name]) for name in columns):
             raise ValueError("non-finite feature")
     return result
 
 
-def examples(conn, source=HISTORY, *, require_labels=True, skipped=None):
+def examples(conn, source=HISTORY, *, require_labels=True, skipped=None, pair=DEFAULT_PAIR):
     """Yield complete pairs in chronological order. Labels are attached after feature construction."""
+    feature_columns(pair)  # Validate before constructing the two-asset query.
     query = """
         SELECT m.open_ts,m.coin,m.ticker,m.strike_usd,m.strike_type,
                CASE WHEN m.status='finalized' THEN m.result END AS outcome,
@@ -130,16 +140,16 @@ def examples(conn, source=HISTORY, *, require_labels=True, skipped=None):
           AND s.observed_at BETWEEN m.open_ts AND m.open_ts+?
         ORDER BY m.open_ts,m.coin,s.observed_at
     """
-    cursor = conn.execute(query, (source, WINDOW_SECONDS, *DATASET_COINS, CHECKPOINTS[-1]))
+    cursor = conn.execute(query, (source, WINDOW_SECONDS, *pair, CHECKPOINTS[-1]))
     for start, group in groupby(cursor, key=lambda r: r["open_ts"]):
-        by_coin = {coin: [] for coin in DATASET_COINS}
+        by_coin = {coin: [] for coin in pair}
         for r in group:
             by_coin[r["coin"]].append(r)
         try:
             if any(len({r["ticker"] for r in rows}) != 1 for rows in by_coin.values()):
                 raise ValueError("missing or ambiguous pair")
             chosen = {c: checkpoint_rows(rows, start, source) for c, rows in by_coin.items()}
-            features = paired_features(start, chosen, source)
+            features = paired_features(start, chosen, source, pair)
             labels = {c: {"yes": 1, "no": 0}.get(rows[0]["outcome"]) for c, rows in chosen.items()}
             if require_labels and None in labels.values():
                 raise ValueError("unresolved outcome")
@@ -147,25 +157,25 @@ def examples(conn, source=HISTORY, *, require_labels=True, skipped=None):
             if skipped is not None:
                 skipped[str(exc)] += 1
             continue
-        for coin in DATASET_COINS:
+        for coin in pair:
             yield dict(open_ts=start, asof_ts=start + CHECKPOINTS[-1], coin=coin,
                        ticker=chosen[coin][0]["ticker"], source=source, **features[coin], label_yes=labels[coin])
 
 
-def export(database, output, source=HISTORY, *, require_labels=True):
+def export(database, output, source=HISTORY, *, require_labels=True, pair=DEFAULT_PAIR):
     if output.suffix.lower() != ".csv" or output.resolve() == database.resolve():
         raise ValueError("Choose a separate .csv output file")
     skipped = Counter()
     labels = Counter()
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        rows = examples(conn, source, require_labels=require_labels, skipped=skipped)
+        rows = examples(conn, source, require_labels=require_labels, skipped=skipped, pair=pair)
         first = next(rows, None)
         if first is None:
             raise ValueError(f"No complete {source} pairs. Skipped windows: {dict(skipped)}")
         output.parent.mkdir(parents=True, exist_ok=True)
         with output.open("w", newline="", encoding="utf-8") as stream:
-            writer = csv.DictWriter(stream, (*META, *FEATURE_COLUMNS, "label_yes"))
+            writer = csv.DictWriter(stream, (*META, *feature_columns(pair), "label_yes"))
             writer.writeheader()
             for row in chain((first,), rows):
                 writer.writerow(row)
@@ -177,13 +187,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path)
     parser.add_argument("--source", choices=(HISTORY, LIVE), default=HISTORY)
+    parser.add_argument("--pair", nargs=2, type=str.upper, choices=DATASET_COINS, default=DEFAULT_PAIR,
+                        help="two distinct assets to compare, default BTC ETH")
     parser.add_argument("--include-unlabeled", action="store_true", help="also include unresolved pairs")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     db = args.database or Path(collection_config()[1])
-    output = args.output or Path("Private") / f"features_{args.source}.csv"
+    pair = tuple(args.pair)
+    suffix = "" if pair == DEFAULT_PAIR else "_" + "_".join(pair).lower()
+    output = args.output or Path("Private") / f"features_{args.source}{suffix}.csv"
     try:
-        labels, skipped = export(db, output, args.source, require_labels=not args.include_unlabeled)
+        labels, skipped = export(db, output, args.source, require_labels=not args.include_unlabeled, pair=pair)
     except (ValueError, sqlite3.Error) as exc:
         parser.error(str(exc))
     print(f"{output}: {labels.total()} rows, {len(FEATURE_COLUMNS)} features, "

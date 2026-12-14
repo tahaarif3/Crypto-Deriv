@@ -17,9 +17,9 @@ from config import Config, load_config
 from database import Database
 from delivery import ScalpDelivery, destination
 from fees import fill_price
-from market import COINS, ET, MarketScanner
+from market import COINS, DATASET_COINS, ET, MarketScanner
 from ml.collect import sample_live, track_settlements
-from ml.export_windows import export_windows
+from ml.export_windows import WINDOWS_PER_DAY, export_windows, recent_coverage
 from ml.windows import track_windows
 
 LOG = logging.getLogger("crypto_scanner.discord")
@@ -210,7 +210,7 @@ def register_commands(bot: ScannerBot) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         await interaction.followup.send(embed=await bot.scalp.scan_embed(), ephemeral=True)
 
-    @bot.tree.command(description="Download completed BTC and ETH 15-minute windows as a private CSV.")
+    @bot.tree.command(description="Download completed BTC, ETH, SOL and XRP 15-minute windows as a private CSV.")
     @app_commands.describe(days="Days to include, from 1 to 30 (default 1)")
     async def dataset(interaction: discord.Interaction, days: app_commands.Range[int, 1, 30] = 1):
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -220,12 +220,15 @@ def register_commands(bot: ScannerBot) -> None:
                 await private(interaction, "No completed windows have been recorded for those dates yet.")
                 return
             with io.BytesIO(output.getvalue().encode("utf-8")) as data:
-                await interaction.followup.send(f"{count} of {192 * days} possible BTC and ETH rows. Times are UTC.",
+                expected = WINDOWS_PER_DAY * len(DATASET_COINS) * days
+                message = f"{count} of {expected} possible rows for {', '.join(DATASET_COINS)}. Times are UTC."
+                await interaction.followup.send(message,
                                                 file=discord.File(data, filename="crypto-15min-windows.csv"),
                                                 ephemeral=True)
 
-    @bot.tree.command(description="Show market feed health, alert delivery and active fee assumptions.")
+    @bot.tree.command(description="Show market feeds, saved 15-minute windows, recent snapshots and alert delivery.")
     async def status(interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
         now = datetime.now(UTC)
         snap = bot.scanner.snapshot(now)
         embed = discord.Embed(title="Scalp scanner status", description=bot.scalp.status(), timestamp=now)
@@ -240,9 +243,17 @@ def register_commands(bot: ScannerBot) -> None:
             velocity = number(snap.velocity_30s.get(coin))
             embed.add_field(name=coin, value=f"{detail} · Coinbase {age}\n60s range {span} USD · "
                             f"30s change {velocity} USD", inline=False)
+        coverage = await asyncio.to_thread(recent_coverage, bot.db.path, now.timestamp())
+        saved = []
+        for coin, (windows, results, latest) in coverage.items():
+            age = f"{int(now.timestamp() - latest)}s ago" if latest is not None else "none in 15m"
+            saved.append(f"{coin} · {windows}/{WINDOWS_PER_DAY} windows · {results} results · last snapshot {age}")
+        if not bot.config.ml_collection_enabled:
+            saved.append("In-bot recording is disabled.")
+        embed.add_field(name="Dataset · last 24 completed hours", value="\n".join(saved), inline=False)
         embed.set_footer(text="Alert only · conservative Kalshi taker fees on entry and exit · "
                          f"risk cap {money(bot.strategy.max_risk_usd)}")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     @bot.tree.command(name="log", description="Journal a paper/manual fill or settlement. Use trade_id to close an open position.")
     @app_commands.describe(

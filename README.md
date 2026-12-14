@@ -77,6 +77,8 @@ On Windows, run `.\.venv\Scripts\python.exe bot.py`. After command sync, open `/
 
 ## Collecting ML data
 
+The bot records BTC, ETH, SOL and XRP independently of alert delivery. Use `/status` to check how many completed windows and official results were saved per coin in the past 24 hours. It also shows how recently the database received a five-second snapshot for each asset, even when alerts are paused.
+
 Run commands from the repo root with the installed virtual environment. On Windows use `.venv\Scripts\python.exe` in place of `.venv/bin/python`. The standalone collector uses public market data and needs no Discord credentials. It reads the same `DATABASE_PATH` and `KALSHI_BASE_URL` as the bot.
 
 ```bash
@@ -87,16 +89,16 @@ Run commands from the repo root with the installed virtual environment. On Windo
 ```
 
 - **Live** runs until Ctrl+C. Add `--seconds 60` for a short test. The Discord bot already runs these workers by default. Use one live collector per database. If running standalone alongside Discord, set `ML_COLLECTION_ENABLED=false` in the bot's environment.
-- **Status** prints label counts and usable observations by coin and source. `missing_contract_slots` counts absent quarter-hour contracts between the first and last recorded windows, including exchange breaks. `paired_history_at_5m` counts windows with labeled BTC and ETH markets and usable one-minute candles ending exactly five minutes after opening. The time fields are Unix seconds.
+- **Status** prints label counts and usable observations by coin and source. `missing_contract_slots` counts absent quarter-hour contracts between the first and last recorded windows, including exchange breaks. `paired_history_at_5m` counts windows with labeled BTC and ETH markets and usable one-minute candles ending exactly five minutes after opening. `all_assets_history_at_5m` applies the same test to all four assets in the same quarter-hour. The time fields are Unix seconds.
 - **Backfill** imports completed UTC quarter-hours in the range from start up to but excluding end. The default end is the most recent completed quarter-hour. The collector saves batches and can rerun an overlapping range to repair missing candles. It queries both [recent and archived Kalshi data](https://docs.kalshi.com/getting_started/historical_data) as needed. Archived periods can take longer because they use individual contract requests. For experiments, set an alternate file before the subcommand, e.g. `python -m ml.collect --database research.sqlite3 backfill --days 1`.
 
 ### Dataset
 
-Use **`/dataset` in Discord** to download the last 24 hours as a private CSV. Select `days` to export 1–30 days. Each completed UTC quarter-hour contributes one BTC row and one ETH row when Coinbase has published both candles (192 rows per full day). Collection runs even when no alert fires.
+Use **`/dataset` in Discord** to download the last 24 hours as a private CSV. Select `days` to export 1–30 days. Each completed UTC quarter-hour contributes up to four rows, one per coin. A full day is 96 windows per coin, or 384 rows. Each coin can be recorded even if another coin has missing candles.
 
-Each row gives the start and end time, USD open, high, low and close, the high and low relative to the open, and the close direction (`up`, `down` or `flat`). The open and close are the first and last Coinbase trades in the interval. The Kalshi ticker, strike, official YES/NO result and expiration value are separate columns. Unavailable values stay blank. A finalized contract can settle differently from the Coinbase move. [Coinbase product candles](https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-product-candles) · [Kalshi market fields](https://docs.kalshi.com/api-reference/market/get-markets)
+Each row gives the start and end time, USD open, high, low and close, the high and low relative to the open, and the close direction (`up`, `down` or `flat`). For cross-asset comparisons, `spot_change_pct` is 100 × (close − open) / open and `spot_range_pct` is 100 × (high − low) / open. A value of 0.05 means 0.05%. The open and close are the first and last Coinbase trades in the interval. The Kalshi ticker, strike, official YES/NO result and expiration value are separate columns. Unavailable values stay blank. A finalized contract can settle differently from the Coinbase move. [Coinbase product candles](https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-product-candles) · [Kalshi market fields](https://docs.kalshi.com/api-reference/market/get-markets)
 
-On first startup the recorder requests the last 24 hours of completed candles. It saves its coverage start in SQLite and checks for missing intervals after restarts. For a CSV of the full recorded history, run the following from the repository with the collector's `DATABASE_PATH`. The export reads the `spot_window_dataset` view and includes only public market data.
+On first startup for each coin, the recorder requests the last 24 hours of completed candles. To extend earlier history, use the backfill command above with a UTC start time. Upgrades retain the existing observations. Historical imports cannot reconstruct past five-second books. It saves its coverage start in SQLite and checks for missing intervals after restarts. For a CSV of the full recorded history, run the following from the repository with the collector's `DATABASE_PATH`. The export reads the `spot_window_dataset` view and includes only public market data.
 
 ```bash
 .venv/bin/python -m ml.export_windows > crypto-15min-windows.csv
@@ -105,10 +107,10 @@ On first startup the recorder requests the last 24 hours of completed candles. I
 The same database also holds the underlying observations. Spot prices are in USD and contract quotes are in cents.
 
 - `markets` stores each ticker, coin, window, strike and status. A background task checks closed contracts every 30 seconds. Only finalized Kalshi YES/NO results are labels. The official expiration value is stored separately from Coinbase spot. Unresolved contracts are checked again after restart.
-- `snapshots` stores one row per ticker, source and time bucket. `live_5s` samples the latest Coinbase ticker and Kalshi book every five seconds. It includes the latest trade size and side, rolling 24h Coinbase volume, spot bid/ask, contract bids/asks, spread, best bid depths, cumulative market volume and open interest when supplied. Missing active contracts leave gaps. The recorder flags stale inputs, missing prices and invalid quotes in `quality`.
+- `snapshots` stores one row per ticker, source and time bucket. `live_5s` samples the latest Coinbase ticker and Kalshi book every five seconds. It includes the latest trade size and side, rolling 24h Coinbase volume, spot bid/ask, contract bids/asks, spread, best bid depths, cumulative market volume and open interest when supplied. New live rows also store the high minus low of individual spot trades over 60 seconds (`spot_range_60s_usd`) and the signed 30-second move (`spot_change_30s_usd`). They remain empty for old rows, warm-up and missing data. Missing active contracts leave gaps. The recorder flags stale inputs, missing prices and invalid quotes in `quality`.
 - `history_1m` combines [Coinbase minute candles](https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-product-candles) with [Kalshi minute candles](https://docs.kalshi.com/api-reference/market/batch-get-market-candlesticks). Both are aligned to minute **end**. Per-minute volumes are separate from cumulative or 24h fields. Historical depth and tick-level details stay null. Missing minutes are flagged and never filled using later prices.
 
-For a five-minute forecast use only observations with `observed_at <= open_ts + 300` and `quality = 'ok'`. Live `bucket_ts` rounds down and can precede the actual sample, so filter on `observed_at`. Live `book_ts` is the polling round start. Historical timestamps describe candle boundaries, without a guarantee of publication latency. Historical and live rows can coexist for one ticker. Choose a single source per example, keep BTC and ETH from the same window together in chronological splits, and reserve results, expiration values and settlement times for evaluation.
+For a five-minute forecast use only observations with `observed_at <= open_ts + 300` and `quality = 'ok'`. Live `bucket_ts` rounds down and can precede the actual sample, so filter on `observed_at`. Live `book_ts` is the time recorded for that asset’s order book request. Historical timestamps describe candle boundaries, without a guarantee of publication latency. Historical and live rows can coexist for one ticker. Choose a single source per example, keep coins from the same window together in chronological splits, and reserve results, expiration values and settlement times for evaluation.
 
 ## Five-minute model features
 
@@ -117,17 +119,18 @@ Run [ml/features.py](ml/features.py) alongside the collector. It opens SQLite re
 ```bash
 .venv/bin/python -m ml.features
 .venv/bin/python -m ml.features --source live_5s --include-unlabeled
+.venv/bin/python -m ml.features --pair SOL XRP
 ```
 
-The default file is `Private/features_history_1m.csv`. The second command writes `Private/features_live_5s.csv` when at least one complete pair is available. Use `--database PATH` or `--output PATH.csv` to override the paths.
+The default pair is BTC and ETH. Its default file is `Private/features_history_1m.csv`. Select any two distinct coins with `--pair`. For example, `--pair SOL XRP` writes `Private/features_history_1m_sol_xrp.csv` with the indicator `is_xrp`. The second command writes `Private/features_live_5s.csv` when at least one complete pair is available. Use `--database PATH` or `--output PATH.csv` to override the paths.
 
-Each window contributes two rows in chronological order. Use only `FEATURE_COLUMNS` as model inputs. The five metadata columns are `open_ts`, `asof_ts`, `coin`, `ticker` and `source`. The target `label_yes` is 1 for a finalized YES, 0 for a finalized NO and blank for an unresolved contract when explicitly included. Keep both coins from a window in the same train or test partition.
+Each window contributes two rows in chronological order. Use only the columns returned by `feature_columns(pair)` as model inputs. The five metadata columns are `open_ts`, `asof_ts`, `coin`, `ticker` and `source`. The target `label_yes` is 1 for a finalized YES, 0 for a finalized NO and blank for an unresolved contract when explicitly included. Keep both coins from a window in the same train or test partition.
 
 The builder samples minutes 1 through 5. Historical checkpoints use the exact candle end. Live checkpoints use a fresh observation at or before the mark, at most five seconds old, with additional spot and book freshness checks. A missing checkpoint for either coin excludes the pair. The CLI reports skipped windows. Verify historical publication delays separately before simulating fills.
 
 | Inputs | Definition |
 | --- | --- |
-| Asset and time (4) | ETH indicator, sine and cosine of UTC time of day, weekend indicator |
+| Asset and time (4) | Indicator for the second coin (ETH by default), sine and cosine of UTC time of day, weekend indicator |
 | Spot and strike (9) | Distance from strike, 1-, 3- and 4-minute returns, change in successive returns, population standard deviation of four returns, high-to-low range of sampled prices, fraction on the YES side and crossing count between samples. Price changes use basis points (100 bps = 1%). |
 | Kalshi (7) | YES midpoint on a 0–1 scale, spread and 1- and 4-minute midpoint changes in cents, log(1 + open interest), log(1 + four-minute volume) and last minute's volume share. Volume sums minutes 2–5 for history and uses cumulative differences for live. |
 | Paired coin (6) | Other coin's strike distance and 1-minute return, target minus peer 3-minute return, agreement on strike side, correlation of four paired returns and target minus peer YES midpoint. Constant return series and zero-volume shares produce zero. |
@@ -177,8 +180,8 @@ The builder samples minutes 1 through 5. Historical checkpoints use the exact ca
 | Command | What you get |
 | --- | --- |
 | `/scan` | Private preview of the four live contracts, rejection reasons and eligible prices. It never reserves a slot or sends an alert. |
-| `/status` | Channel readiness, polling time, spot freshness, range and velocity for each asset. |
-| `/dataset` | Private CSV of the last 1–30 days of completed BTC and ETH windows, price ranges and settlement results. |
+| `/status` | Channel readiness, spot and book freshness, 60-second range, 30-second change, saved windows, results and snapshot age per coin. |
+| `/dataset` | Private CSV of the last 1–30 days of completed BTC, ETH, SOL and XRP windows, price changes, ranges and settlement results. |
 | `/log` | Record an actual or paper fill. Supply the coin, side, full-contract quantity, and entry price in cents. Add a sale price or settlement outcome to log an already completed position. |
 | `/history` | Recent trades and their IDs, including open and partially closed positions. Set `limit` to change the row count. |
 | `/pnl` | Validation progress toward 100 completed trades and results under the recorded, standard, and Gold fee tiers. |

@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import re
 import time
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -10,12 +11,14 @@ from pathlib import Path
 import aiosqlite
 
 from fees import CENT, ZERO, fill_price, full_contracts, order_fee
+from market import COINS
 
 # All timestamps are UTC Unix seconds. Keep settlement fields out of feature rows.
-SCHEMA = """
+_COIN_CHECK = "coin IN (" + ",".join(f"'{coin}'" for coin in COINS) + ")"
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS markets (
     ticker TEXT PRIMARY KEY,
-    coin TEXT NOT NULL CHECK(coin IN ('BTC','ETH')),
+    coin TEXT NOT NULL CHECK({_COIN_CHECK}),
     open_ts INTEGER NOT NULL,
     close_ts INTEGER NOT NULL,
     strike_usd REAL,
@@ -29,12 +32,12 @@ CREATE TABLE IF NOT EXISTS markets (
 CREATE INDEX IF NOT EXISTS markets_due ON markets(status,close_ts);
 CREATE INDEX IF NOT EXISTS markets_coin_window ON markets(coin,open_ts,close_ts);
 CREATE TABLE IF NOT EXISTS spot_window_inceptions (
-    coin TEXT PRIMARY KEY CHECK(coin IN ('BTC','ETH')),
+    coin TEXT PRIMARY KEY CHECK({_COIN_CHECK}),
     start_ts INTEGER NOT NULL CHECK(start_ts >= 0 AND start_ts % 900 = 0)
 );
 CREATE TABLE IF NOT EXISTS spot_windows (
     window_start INTEGER NOT NULL CHECK(window_start >= 0 AND window_start % 900 = 0),
-    coin TEXT NOT NULL CHECK(coin IN ('BTC','ETH')),
+    coin TEXT NOT NULL CHECK({_COIN_CHECK}),
     spot_open REAL NOT NULL CHECK(spot_open > 0),
     spot_high REAL NOT NULL CHECK(spot_high >= spot_open AND spot_high >= spot_close),
     spot_low REAL NOT NULL CHECK(spot_low > 0 AND spot_low <= spot_open AND spot_low <= spot_close),
@@ -74,6 +77,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     yes_open_bid_cents REAL, yes_open_ask_cents REAL, last_price_cents REAL,
     market_volume REAL, market_volume_1m REAL, open_interest REAL,
     quality TEXT NOT NULL,
+    spot_range_60s_usd REAL, spot_change_30s_usd REAL,
     PRIMARY KEY(ticker,source,bucket_ts)
 );
 CREATE INDEX IF NOT EXISTS snapshot_time ON snapshots(source,bucket_ts);
@@ -141,9 +145,51 @@ CREATE VIEW IF NOT EXISTS positions AS
 """
 
 
-def _alert_coin(coin: str) -> str:
+_SNAPSHOT_FIELDS = """
+    ticker source bucket_ts observed_at seconds_remaining
+    spot_ts book_ts spot_usd spot_open_usd spot_high_usd spot_low_usd spot_volume_1m
+    spot_volume_24h last_size trade_side spot_bid_usd spot_ask_usd
+    yes_bid_cents yes_ask_cents no_bid_cents no_ask_cents spread_cents yes_depth no_depth
+    yes_open_bid_cents yes_open_ask_cents last_price_cents market_volume market_volume_1m
+    open_interest quality spot_range_60s_usd spot_change_30s_usd
+""".split()
+
+
+async def _upgrade_dataset(conn: aiosqlite.Connection) -> None:
+    """Run under the startup write lock. SQLite cannot widen a CHECK in place."""
+    legacy = re.compile(r"\bcoin\s+IN\s*\(\s*'BTC'\s*,\s*'ETH'\s*\)", re.IGNORECASE)
+    rebuilt = False
+    for table in ("markets", "spot_windows", "spot_window_inceptions"):
+        [(definition,)] = await conn.execute_fetchall(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,))
+        expanded = legacy.sub(_COIN_CHECK, definition)
+        if definition == expanded:
+            continue
+        # Keep the original names so views and the large snapshots child table
+        # always refer to the same parents. Restore any user indexes or triggers.
+        dependents = await conn.execute_fetchall(
+            "SELECT sql FROM sqlite_master WHERE tbl_name=? AND type IN ('index','trigger') AND sql IS NOT NULL",
+            (table,),
+        )
+        await conn.execute(f"CREATE TEMP TABLE prior_dataset AS SELECT * FROM main.{table}")
+        await conn.execute(f"DROP TABLE main.{table}")
+        await conn.execute(expanded)
+        await conn.execute(f"INSERT INTO main.{table} SELECT * FROM temp.prior_dataset")
+        await conn.execute("DROP TABLE temp.prior_dataset")
+        for (sql,) in dependents:
+            await conn.execute(sql)
+        rebuilt = True
+    columns = {row["name"] for row in await conn.execute_fetchall("PRAGMA table_info(snapshots)")}
+    for name in ("spot_range_60s_usd", "spot_change_30s_usd"):
+        if name not in columns:
+            await conn.execute(f"ALTER TABLE snapshots ADD COLUMN {name} REAL")
+    if rebuilt and await conn.execute_fetchall("PRAGMA foreign_key_check"):
+        raise aiosqlite.IntegrityError("Dataset migration would leave broken foreign keys")
+
+
+def _coin(coin: str) -> str:
     coin = coin.strip().upper()
-    if coin not in {"BTC", "ETH", "SOL", "XRP"}:
+    if coin not in COINS:
         raise ValueError("Choose BTC, ETH, SOL, or XRP.")
     return coin
 
@@ -152,14 +198,7 @@ def _coin_side(coin: str, side: str) -> tuple[str, str]:
     side = side.strip().title()
     if side not in {"Up", "Down"}:
         raise ValueError("Choose Up or Down.")
-    return _alert_coin(coin), side
-
-
-def _window_coin(coin: str) -> str:
-    coin = coin.strip().upper()
-    if coin not in {"BTC", "ETH"}:
-        raise ValueError("Choose BTC or ETH.")
-    return coin
+    return _coin(coin), side
 
 
 def _window_boundary(timestamp: int) -> int:
@@ -231,10 +270,13 @@ class Database:
             conn = await aiosqlite.connect(self.path, timeout=10, isolation_level=None)
             conn.row_factory = aiosqlite.Row
             try:
-                await conn.execute("PRAGMA foreign_keys=ON")
                 await conn.execute("PRAGMA journal_mode=WAL")
                 await conn.executescript(SCHEMA)
+                # Only this connection suspends enforcement during the table
+                # rebuild. Check references before commit and enable before use.
+                await conn.execute("PRAGMA foreign_keys=OFF")
                 await conn.execute("BEGIN IMMEDIATE")
+                await _upgrade_dataset(conn)
                 columns = {row["name"] for row in await conn.execute_fetchall("PRAGMA table_info(alerts)")}
                 if "mode" not in columns:
                     await conn.execute("ALTER TABLE alerts ADD COLUMN mode TEXT CHECK(mode IN ('FLIP','SURGE'))")
@@ -255,7 +297,9 @@ class Database:
                 if self._legacy_lotto:
                     await conn.execute("CREATE INDEX IF NOT EXISTS lotto_created ON lotto_alerts(created_at)")
                 await conn.commit()
+                await conn.execute("PRAGMA foreign_keys=ON")
             except BaseException:
+                await conn.rollback()
                 await conn.close()
                 raise
             self._conn = conn
@@ -289,7 +333,7 @@ class Database:
 
     async def spot_window_inception(self, coin: str, requested_start: int) -> int:
         """Remember the earliest intended collector window even if the first fetch fails."""
-        coin = _window_coin(coin)
+        coin = _coin(coin)
         _window_boundary(requested_start)
         async with self._transaction(write=True) as conn:
             await conn.execute(
@@ -309,7 +353,7 @@ class Database:
 
     async def missing_window_starts(self, coin: str, start_ts: int, end_ts: int) -> list[int]:
         """Return missing quarter-hours in [start_ts, end_ts) for this Coinbase product."""
-        coin = _window_coin(coin)
+        coin = _coin(coin)
         _window_range(start_ts, end_ts)
         async with self._transaction() as conn:
             rows = await conn.execute_fetchall(
@@ -326,7 +370,7 @@ class Database:
 
     async def save_spot_windows(self, coin: str, candles: list[dict]) -> None:
         """Upsert complete native Coinbase candles. Never synthesize a missing interval."""
-        coin = _window_coin(coin)
+        coin = _coin(coin)
         now = time.time()
         values = []
         for candle in candles:
@@ -401,13 +445,8 @@ class Database:
                          OR excluded.status='finalized' OR excluded.status=markets.status""", markets)
             if snapshots:
                 await conn.executemany(
-                    """INSERT INTO snapshots VALUES(
-                       :ticker,:source,:bucket_ts,:observed_at,:seconds_remaining,
-                       :spot_ts,:book_ts,:spot_usd,:spot_open_usd,:spot_high_usd,:spot_low_usd,:spot_volume_1m,
-                       :spot_volume_24h,:last_size,:trade_side,:spot_bid_usd,:spot_ask_usd,
-                       :yes_bid_cents,:yes_ask_cents,:no_bid_cents,:no_ask_cents,:spread_cents,:yes_depth,:no_depth,
-                       :yes_open_bid_cents,:yes_open_ask_cents,:last_price_cents,
-                       :market_volume,:market_volume_1m,:open_interest,:quality)
+                    f"""INSERT INTO snapshots({','.join(_SNAPSHOT_FIELDS)})
+                       VALUES({','.join(':' + key for key in _SNAPSHOT_FIELDS)})
                        ON CONFLICT(ticker,source,bucket_ts) DO UPDATE SET
                        spot_usd=excluded.spot_usd,spot_ts=excluded.spot_ts,
                        spot_open_usd=excluded.spot_open_usd,spot_high_usd=excluded.spot_high_usd,
@@ -419,7 +458,7 @@ class Database:
                        last_price_cents=excluded.last_price_cents,market_volume_1m=excluded.market_volume_1m,
                        open_interest=excluded.open_interest,quality=excluded.quality
                        WHERE snapshots.source='history_1m' AND snapshots.quality!='ok' AND excluded.quality='ok'""",
-                    snapshots)
+                    ({"spot_range_60s_usd": None, "spot_change_30s_usd": None, **row} for row in snapshots))
 
     async def pending_markets(self, now: float) -> list:
         async with self._transaction(write=True) as conn:
@@ -437,18 +476,24 @@ class Database:
         async with self._transaction() as conn:
             counts = await self._one(conn, """SELECT count(*) contracts,count(result) labeled,
                 min(open_ts) first_open,max(close_ts) last_close,
-                coalesce((max(close_ts)-min(open_ts))/900*2-count(*),0) missing_contract_slots
-                FROM markets""")
+                (SELECT coalesce((max(open_ts)-min(open_ts))/900+1,0)*? - count(*) FROM (
+                    SELECT DISTINCT coin,open_ts FROM markets WHERE open_ts%900=0 AND close_ts=open_ts+900
+                )) missing_contract_slots
+                FROM markets""", (len(COINS),))
             rows = await conn.execute_fetchall("""SELECT source,coin,count(*) AS samples,
                 sum(quality='ok') AS usable, count(DISTINCT ticker) AS markets,
                 max(observed_at) AS latest_observation
                 FROM snapshots JOIN markets USING(ticker) GROUP BY source,coin""")
-            pairs = await self._one(conn, """SELECT count(*) FROM (
-                SELECT open_ts FROM markets JOIN snapshots USING(ticker)
+            history = await self._one(conn, """SELECT
+                count(CASE WHEN paired=2 THEN 1 END) paired_history_at_5m,
+                count(CASE WHEN assets=? THEN 1 END) all_assets_history_at_5m FROM (
+                SELECT open_ts, count(DISTINCT coin) assets,
+                    count(DISTINCT CASE WHEN coin IN ('BTC','ETH') THEN coin END) paired
+                FROM markets JOIN snapshots USING(ticker)
                 WHERE source='history_1m' AND observed_at=open_ts+300 AND quality='ok'
                       AND result IS NOT NULL
-                GROUP BY open_ts HAVING count(DISTINCT coin)=2)""")
-            return {**dict(counts), "paired_history_at_5m": pairs[0], "coverage": [dict(r) for r in rows]}
+                GROUP BY open_ts)""", (len(COINS),))
+            return {**dict(counts), **dict(history), "coverage": [dict(r) for r in rows]}
 
     async def get_config(self) -> dict[str, str]:
         async with self._transaction() as conn:
@@ -488,7 +533,7 @@ class Database:
         return used < 4
 
     async def scalp_allowed(self, coin: str, window_close: int, *, now: float | None = None) -> bool:
-        coin = _alert_coin(coin)
+        coin = _coin(coin)
         async with self._transaction() as conn:
             return await self._scalp_allowed(conn, coin, window_close, time.time() if now is None else now)
 

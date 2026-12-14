@@ -1,4 +1,4 @@
-"""Public BTC/ETH dataset. Run from the repo root with python -m ml.collect."""
+"""Public four-asset dataset. Run from the repo root with python -m ml.collect."""
 
 import argparse
 import asyncio
@@ -23,6 +23,7 @@ LOG = logging.getLogger(__name__)
 COINBASE = "https://api.exchange.coinbase.com/products"
 DAY = 86400
 MARKET_RECHECK_SECONDS = 300
+REQUEST_INTERVAL = 0.12
 
 
 def num(value):
@@ -68,6 +69,7 @@ def sample(m, source, at, *, spot=None, bid=None, ask=None, errors=(), **values)
                seconds_remaining=m["close_ts"] - at, spot_usd=spot, spot_ts=None, book_ts=None,
                spot_open_usd=None, spot_high_usd=None, spot_low_usd=None, spot_volume_1m=None,
                spot_volume_24h=None, last_size=None, trade_side=None, spot_bid_usd=None, spot_ask_usd=None,
+               spot_range_60s_usd=None, spot_change_30s_usd=None,
                yes_bid_cents=bid, yes_ask_cents=ask, no_bid_cents=round(100 - ask, 6) if ask is not None else None,
                no_ask_cents=round(100 - bid, 6) if bid is not None else None,
                spread_cents=round(ask - bid, 6) if bid is not None and ask is not None else None,
@@ -111,6 +113,8 @@ def live_rows(snap: Snapshot, now: float):
             spot_volume_24h=num(spot.volume_24h) if spot else None, last_size=num(spot.size) if spot else None,
             trade_side=spot.side if spot else None, spot_bid_usd=num(spot.bid) if spot else None,
             spot_ask_usd=num(spot.ask) if spot else None,
+            spot_range_60s_usd=num(snap.range_60s.get(coin)),
+            spot_change_30s_usd=num(snap.velocity_30s.get(coin)),
         ))
     return contracts, rows
 
@@ -146,15 +150,27 @@ class PublicData:
     def __init__(self, session, base_url):
         self.session = session
         self.base = base_url
+        self._next_request = 0.0
+        self._rate_lock = asyncio.Lock()
+
+    async def _pace(self):
+        # Stagger requests from all coin workers without serializing their responses.
+        loop = asyncio.get_running_loop()
+        async with self._rate_lock:
+            while (delay := self._next_request - loop.time()) > 0:
+                await asyncio.sleep(delay)
+            self._next_request = loop.time() + REQUEST_INTERVAL
 
     async def get(self, path, **params):
         url = path if path.startswith("https://") else self.base + path
         for attempt in range(5):
             wait = 2 ** attempt
+            await self._pace()
             try:
                 async with self.session.get(url, params=params) as response:
                     if response.status == 429:
                         wait = max(wait, _retry_after(response.headers.get("Retry-After")))
+                        self._next_request = max(self._next_request, asyncio.get_running_loop().time() + wait)
                     response.raise_for_status()
                     return await response.json(loads=lambda raw: json.loads(raw, parse_float=Decimal))
             except (aiohttp.ClientError, TimeoutError) as exc:
@@ -198,7 +214,6 @@ class PublicData:
                 path = "/historical/markets/" + quote(m["ticker"], safe="") + "/candlesticks"
                 data = await self.get(path, period_interval=1, start_ts=m["open_ts"], end_ts=m["close_ts"])
                 result[m["ticker"]] = data["candlesticks"]
-                await asyncio.sleep(0.12)
             return result
         data = await self.get("/markets/candlesticks", period_interval=1, start_ts=start, end_ts=end,
                               market_tickers=",".join(m["ticker"] for m in listings))
@@ -232,7 +247,6 @@ async def backfill(db, api, start, end):
             count += len(group)
             LOG.info("%s through %s: %d contracts, %d/%d usable minutes", coin, datetime.fromtimestamp(right, UTC),
                      len(group), sum(r["quality"] == "ok" for r in rows), len(rows))
-            await asyncio.sleep(0.12)
     expected = (end - start) // WINDOW_SECONDS * len(DATASET_COINS)
     if count < expected:
         LOG.warning("Found %s/%s expected contract windows", count, expected)
@@ -312,7 +326,6 @@ async def settle_due(db, api, now):
             await db.save_dataset([m], [])
         except Exception:
             LOG.exception("Will retry settlement for %s", ticker)
-        await asyncio.sleep(0.12)
 
 
 async def sample_live(db, scanner):
@@ -390,7 +403,7 @@ async def main():
                 await backfill_windows(db, api, start, end)
                 await backfill(db, api, start, end)
         elif args.command == "live":
-            LOG.info("Recording BTC and ETH to %s", db.path)
+            LOG.info("Recording %s to %s", ", ".join(DATASET_COINS), db.path)
             await live(db, base, args.seconds)
         print(json.dumps(await db.dataset_stats(), indent=2))
     finally:

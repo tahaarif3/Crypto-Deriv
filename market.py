@@ -21,7 +21,7 @@ from websockets.exceptions import WebSocketException
 
 log = logging.getLogger(__name__)
 COINS = ("BTC", "ETH", "SOL", "XRP")
-DATASET_COINS = ("BTC", "ETH")
+DATASET_COINS = COINS
 SERIES = {coin: f"KX{coin}15M" for coin in COINS}
 PRODUCTS = {f"{coin}-USD": coin for coin in COINS}
 POLL_SECONDS = 2.5
@@ -446,7 +446,7 @@ class MarketScanner:
             if price <= 0:
                 raise ValueError("Coinbase trade has an invalid price")
             if kind == "ticker":
-                if coin in DATASET_COINS and fresh(stamp, now, MAX_SPOT_AGE_SECONDS):
+                if fresh(stamp, now, MAX_SPOT_AGE_SECONDS):
                     previous = self._dataset_spots.get(coin)
                     if previous is None or stamp >= previous.time:
                         self._dataset_spots[coin] = Spot(
@@ -469,9 +469,7 @@ class MarketScanner:
             try:
                 async with connect(COINBASE_URL, open_timeout=10, close_timeout=3,
                                    ping_interval=15, ping_timeout=15) as socket:
-                    channels = ["matches", "heartbeat"]
-                    if coin in DATASET_COINS:
-                        channels.append("ticker")
+                    channels = ["matches", "heartbeat", "ticker"]
                     product = f"{coin}-USD"
                     await socket.send(json.dumps({"type": "subscribe", "product_ids": [product], "channels": channels}))
                     connected = loop.time()

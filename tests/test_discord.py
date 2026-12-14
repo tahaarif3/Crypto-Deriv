@@ -19,6 +19,7 @@ from bot import AlertActions, ScannerBot
 from config import Config, Strategy
 from delivery import destination
 from market import Book, Market, Spot, Snapshot
+from ml.collect import live_rows
 
 
 def live_snapshot(now, *coins):
@@ -234,19 +235,42 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
         last = int(self.now.timestamp()) // 900 * 900 - 900
         candle = dict(window_start=last, spot_open=100, spot_high=102, spot_low=99, spot_close=101)
         await self.bot.db.save_spot_windows("BTC", [candle, dict(candle, window_start=last - 86400)])
+        await self.bot.db.save_spot_windows("ETH", [dict(candle, spot_close=99)])
+        await self.bot.db.save_spot_windows("SOL", [dict(candle, spot_close=100)])
+        await self.bot.db.save_spot_windows("XRP", [
+            dict(window_start=last, spot_open=1.2, spot_high=1.2005, spot_low=1.1995, spot_close=1.2001)
+        ])
         call = interaction()
         async def inspect_download(message, *, file, ephemeral):
             self.assertTrue(ephemeral)
-            self.assertIn("1 of 192", message)
+            self.assertIn("4 of 384", message)
             rows = list(csv.DictReader(io.StringIO(file.fp.read().decode())))
-            self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0]["coin"], "BTC")
-            self.assertEqual(rows[0]["spot_direction"], "up")
+            self.assertEqual([r["coin"] for r in rows], ["BTC", "ETH", "SOL", "XRP"])
+            self.assertEqual([r["spot_direction"] for r in rows], ["up", "down", "flat", "up"])
+            self.assertEqual([float(r["spot_change_pct"]) for r in rows], [1, -1, 0, .00833333])
+            self.assertEqual([float(r["spot_range_pct"]) for r in rows], [3, 3, 3, .08333333])
             self.assertEqual(rows[0]["kalshi_result"], "")
             self.assertEqual(rows[0]["start_utc"], datetime.fromtimestamp(last, UTC).isoformat())
         call.followup.send.side_effect = inspect_download
         await command(call)
         call.followup.send.assert_awaited_once()
+
+    async def test_status_counts_saved_data_independent_of_alerts(self):
+        now = datetime.now(UTC)
+        ts = int(now.timestamp()) // 900 * 900 - 900
+        await self.bot.db.save_spot_windows("SOL", [
+            dict(window_start=start, spot_open=100, spot_high=102, spot_low=99, spot_close=101)
+            for start in (ts, ts - 86400)
+        ])
+        await self.bot.db.save_dataset(*live_rows(live_snapshot(now, "XRP"), now.timestamp()))
+        call = interaction()
+        await self.bot.tree.get_command("status").callback(call)
+        payload = call.followup.send.await_args.kwargs
+        self.assertTrue(payload["ephemeral"])
+        saved = payload["embed"].fields[-1].value
+        self.assertIn("SOL · 1/96 windows · 0 results · last snapshot none", saved)
+        self.assertRegex(saved, r"XRP · 0/96 windows · 0 results · last snapshot \d+s ago")
+        self.channel.send.assert_not_awaited()
 
     async def test_pause_survives_restart_and_previews_use_no_slot(self):
         config = self.bot.tree.get_command("config").callback

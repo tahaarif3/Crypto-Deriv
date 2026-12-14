@@ -2,10 +2,11 @@ import asyncio
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from database import Database
+from database import SCHEMA, Database
 
 
 START = 1_700_000_100
@@ -38,6 +39,101 @@ class WindowDatabaseTests(unittest.IsolatedAsyncioTestCase):
             return [dict(r) for r in conn.execute("SELECT * FROM spot_window_dataset ORDER BY window_start,coin")]
         finally:
             conn.close()
+
+    def legacy_database(self):
+        path = self.path.with_name("two-assets.sqlite3")
+        schema = SCHEMA.replace("('BTC','ETH','SOL','XRP')", "('BTC','ETH')").replace(
+            "    spot_range_60s_usd REAL, spot_change_30s_usd REAL,\n", "")
+        self.assertEqual(schema.count("CHECK(coin IN ('BTC','ETH'))"), 3)
+        self.assertNotIn("spot_range_60s_usd", schema)
+        with closing(sqlite3.connect(path)) as conn:
+            conn.executescript(schema)
+            conn.executescript("""
+                INSERT INTO markets(ticker,coin,open_ts,close_ts,status,result,checked_at)
+                    VALUES('old','BTC',900,1800,'finalized','yes',1810);
+                INSERT INTO snapshots(ticker,source,bucket_ts,observed_at,seconds_remaining,spot_usd,quality)
+                    VALUES('old','live_5s',1100,1100.1,699.9,42001.25,'ok'),
+                          ('old','history_1m',1200,1200,600,42003.75,'ok');
+                INSERT INTO spot_window_inceptions VALUES('ETH',900);
+                INSERT INTO spot_windows VALUES(900,'BTC',42000,42005,41999,42002);
+                INSERT INTO settings VALUES('scalp_alerts_enabled','false');
+                INSERT INTO trades(coin,side,contracts,entry_ticks,gold,standard_fee,gold_fee,notes,opened_at)
+                    VALUES('ETH','Up',3,4500,0,6,6,'retained',910);
+                CREATE INDEX custom_result ON markets(result);
+                CREATE VIEW custom_windows AS SELECT * FROM spot_windows;
+                CREATE TRIGGER custom_trigger AFTER INSERT ON spot_windows BEGIN
+                    INSERT OR REPLACE INTO settings VALUES('last_coin',new.coin);
+                END;
+            """)
+        return path
+
+    async def test_four_asset_migration_preserves_records_and_constraints(self):
+        path = self.legacy_database()
+        db = Database(path)
+        await db.open()
+        self.addAsyncCleanup(db.close)
+        self.assertEqual(await db.get_config(), {"scalp_alerts_enabled": "false"})
+        self.assertEqual((await db.get_trade(1))["notes"], "retained")
+        self.assertEqual(await db.spot_window_inception("ETH", 1800), 900)
+        async with db._transaction() as conn:
+            self.assertEqual((await conn.execute_fetchall("PRAGMA foreign_keys"))[0][0], 1)
+            rows = await conn.execute_fetchall("SELECT * FROM snapshots ORDER BY source")
+            self.assertEqual([r["spot_usd"] for r in rows], [42003.75, 42001.25])
+            for row in rows:
+                self.assertIsNone(row["spot_range_60s_usd"])
+                self.assertIsNone(row["spot_change_30s_usd"])
+            with self.assertRaises(sqlite3.IntegrityError):
+                await conn.execute("UPDATE snapshots SET ticker='missing'")
+        for coin in ("SOL", "XRP"):
+            self.assertEqual(await db.spot_window_inception(coin, START), START)
+            await db.save_spot_windows(coin.lower(), [bar()])
+            contract = market(coin, status="finalized", result="no", value=10)
+            sample = dict(rows[-1], ticker=contract["ticker"], spot_range_60s_usd=0.0021,
+                          spot_change_30s_usd=-0.0012)
+            await db.save_dataset([contract], [sample])
+        await db.close()
+        await db.open()
+        self.assertEqual((await db.get_config())["last_coin"], "XRP")
+        with closing(sqlite3.connect(path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(conn.execute("SELECT count(*) FROM custom_windows").fetchone(), (3,))
+            self.assertEqual(conn.execute("SELECT coin,kalshi_result FROM spot_window_dataset ORDER BY coin").fetchall(),
+                             [("BTC", "yes"), ("SOL", "no"), ("XRP", "no")])
+            self.assertEqual(conn.execute("SELECT spot_range_60s_usd,spot_change_30s_usd FROM snapshots "
+                                          "WHERE ticker!='old'").fetchall(), [(0.0021, -0.0012)] * 2)
+            indexes = {name for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+            self.assertTrue({"custom_result", "spot_windows_by_coin", "markets_due", "markets_coin_window",
+                             "snapshot_time"} <= indexes)
+        with self.assertRaises(ValueError):
+            await db.save_spot_windows("DOGE", [bar()])
+        with self.assertRaises(sqlite3.IntegrityError):
+            await db.save_dataset([market("DOGE")], [])
+
+    async def test_invalid_child_record_rolls_back_the_migration(self):
+        path = self.legacy_database()
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("UPDATE snapshots SET ticker='missing'")
+            conn.commit()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "broken foreign keys"):
+            await Database(path).open()
+        with closing(sqlite3.connect(path)) as conn:
+            self.assertNotIn("spot_range_60s_usd", {r[1] for r in conn.execute("PRAGMA table_info(snapshots)")})
+            self.assertEqual(conn.execute("SELECT count(*) FROM spot_window_dataset").fetchone(), (1,))
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("INSERT INTO spot_window_inceptions VALUES('SOL',1800)")
+
+    async def test_contract_gaps_count_distinct_assets_per_window(self):
+        self.assertEqual((await self.db.dataset_stats())["missing_contract_slots"], 0)
+        await self.db.save_dataset([market("BTC"), market("ETH"), market("SOL"), market("XRP"),
+                                    market("BTC", ticker="voided", status="voided"),
+                                    market("XRP", START + 1800)], [])
+        self.assertEqual((await self.db.dataset_stats())["missing_contract_slots"], 7)
+        await self.db.save_spot_windows("SOL", [bar(START + 1800)])
+        await self.db.save_dataset([market("XRP", START + 1800, status="finalized", result="no")], [])
+        self.assertEqual(await self.db.spot_market_gaps(START, START + 2700), [START + 1800])
+        await self.db.save_dataset([market("SOL", START + 1800, status="finalized", result="yes")], [])
+        self.assertEqual(await self.db.spot_market_gaps(START, START + 2700), [])
 
     async def test_restart_catchup_and_historic_source(self):
         # No successful spot fetch is required for a durable lower bound.

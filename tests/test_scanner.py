@@ -27,6 +27,7 @@ def listing(coin, opened=START):
 class FeedsTest(unittest.TestCase):
     def test_exact_series_and_window_handover(self):
         self.assertEqual(COINS, ("BTC", "ETH", "SOL", "XRP"))
+        self.assertEqual(DATASET_COINS, COINS)
         for coin in COINS:
             self.assertEqual(PRODUCTS[f"{coin}-USD"], coin)
             old = listing(coin, START - timedelta(minutes=15))
@@ -181,8 +182,7 @@ class NetworkTest(unittest.IsolatedAsyncioTestCase):
             coin = PRODUCTS[product]
             subscriptions[coin] = set(subscribed["channels"])
             event = dict(product_id=product, trade_id=804, time=datetime.now(UTC).isoformat(), price="10.5")
-            if coin in DATASET_COINS:
-                await ws.send(json.dumps(dict(event, type="ticker", volume_24h="100")))
+            await ws.send(json.dumps(dict(event, type="ticker", volume_24h="100")))
             await ws.send(json.dumps(dict(event, type="last_match")))
             if coin == "XRP":
                 await drop_xrp.wait()
@@ -210,8 +210,7 @@ class NetworkTest(unittest.IsolatedAsyncioTestCase):
                 worker = asyncio.create_task(scanner.run(accept))
                 try:
                     await asyncio.wait_for(scanner_ready.wait(), 3)
-                    self.assertEqual(subscriptions, {c: {"matches", "heartbeat", "ticker"} if c in DATASET_COINS
-                                                     else {"matches", "heartbeat"} for c in COINS})
+                    self.assertEqual(subscriptions, {c: {"matches", "heartbeat", "ticker"} for c in COINS})
                     with self.assertLogs("market", "WARNING"):
                         drop_xrp.set()
                         await asyncio.wait_for(xrp_dropped.wait(), 1)

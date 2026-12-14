@@ -1,4 +1,4 @@
-"""Record completed Coinbase Exchange BTC-USD and ETH-USD 15-minute candles."""
+"""Record completed Coinbase Exchange 15-minute candles for the scanner universe."""
 
 import asyncio
 import logging
@@ -79,13 +79,11 @@ async def backfill_windows(db, api, start, end):
         await db.spot_window_inception(coin, start)
         total = 0
         for left in range(start, end, PAGE_SECONDS):
-            added, absent = await _fill_page(db, api, coin, left, min(left + PAGE_SECONDS, end))
+            added, _ = await _fill_page(db, api, coin, left, min(left + PAGE_SECONDS, end))
             total += added
-            if (added or absent) and left + PAGE_SECONDS < end:
-                await asyncio.sleep(0.35)
         return total
 
-    # A failed request for one coin must allow the other coin to finish persisting its pages.
+    # A failed request for one coin must allow all others to finish persisting their pages.
     outcomes = await asyncio.gather(*(collect_coin(coin) for coin in DATASET_COINS), return_exceptions=True)
     for outcome in outcomes:
         if isinstance(outcome, BaseException):

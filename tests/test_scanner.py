@@ -70,10 +70,11 @@ class PublicDataTest(unittest.TestCase):
                 parse_orderbook({"orderbook_fp": {"yes_dollars": [[price, "1"]]}})
 
 
-def trigger_snapshot(side="Down", remaining=600):
+def trigger_snapshot(side="Down", remaining=600, *, target=None):
     # A five-second aligned reference instant makes the closed bins unambiguous.
     snap = snapshot()
-    target, anchor = ("ETH", "BTC") if side == "Down" else ("BTC", "ETH")
+    target = target or ("ETH" if side == "Down" else "BTC")
+    anchor = "BTC" if target == "ETH" else "ETH"
     target_strike, anchor_strike = snap.markets[target].strike, snap.markets[anchor].strike
     near = D("-0.0001") if side == "Down" else D("0.0001")
     anchor_price = anchor_strike * (1 + near)
@@ -103,6 +104,125 @@ def trigger_snapshot(side="Down", remaining=600):
 
 
 class StrategyTest(unittest.TestCase):
+    def test_bullish_break_above_both_closes_and_live_confirmation(self):
+        for coin in ("BTC", "ETH"):
+            snap = trigger_snapshot("Up", target=coin)
+            self.assertIsNotNone(assess(snap, Strategy(), False, NOW).plan)
+            unit = snap.markets[coin].strike * D("0.00001")
+            ticks = snap.samples[coin]
+            start = ticks[0].price
+            # Changes in units from the first close, with all three prices still below strike.
+            for moves, live_move, qualifies in (
+                ((0, -1, 1), 1, True),    # Middle dip, fresh high holds.
+                ((0, 0, 1), 2, True),     # Middle plateau, fresh high advances.
+                ((0, 2, 1), 1, False),    # Up overall but below the middle peak.
+                ((0, 1, 1), 1, False),    # Ties the middle peak.
+                ((0, -2, 0), 0, False),   # Ties the first close.
+                ((0, -2, -1), -1, False), # Recovers only part of the dip.
+                ((0, -1, 1), 0, False),   # The live price gave back the fresh high.
+            ):
+                with self.subTest(coin=coin, moves=moves, live_move=live_move):
+                    bars = tuple(replace(tick, price=start + unit * step) for tick, step in zip(ticks, moves))
+                    changed = replace(snap, samples={**snap.samples, coin: bars},
+                                      spots={**snap.spots, coin: Spot(start + unit * live_move, NOW)})
+                    decision = assess(changed, Strategy(expanded_buys=True), False, NOW)
+                    if qualifies:
+                        self.assertIsNotNone(decision.plan, decision.reasons)
+                        self.assertEqual((decision.evaluation.signal.target.coin, decision.evaluation.signal.side),
+                                         (coin, "Up"))
+                    else:
+                        self.assertIsNone(decision.evaluation.signal)
+                        self.assertIsNone(decision.plan)
+                    self.assertIsNone(assess(changed, Strategy(), False, NOW).plan)
+
+    def test_down_still_needs_two_consecutive_falling_closes(self):
+        snap = trigger_snapshot("Down")
+        ticks = snap.samples["ETH"]
+        # Mirror the qualifying Up dip: middle price rises before the third makes a new low.
+        bars = (ticks[0], replace(ticks[1], price=ticks[0].price + D(".01")), ticks[2])
+        changed = replace(snap, samples={**snap.samples, "ETH": bars})
+        self.assertIsNotNone(assess(snap, Strategy(), False, NOW).plan)
+        for enabled in (True, False):
+            self.assertIsNone(assess(changed, Strategy(expanded_buys=enabled), False, NOW).plan)
+
+    def test_expanded_btc_buy_combines_extension_gap_and_bounded_positive_anchor(self):
+        settings = Strategy(expanded_buys=True, arm_max_cents=39, eth_overextended_pct=D(".035"))
+        normal = replace(settings, expanded_buys=False)
+        later = trigger_snapshot("Up", target="BTC")
+        arm_time = NOW - timedelta(seconds=20)
+        early = change_market(later, "BTC", book=Book(D(38), D(60)))  # 39¢ passive entry.
+        early = change_market(early, "ETH", book=Book(D(50), D(49)))  # 11¢ initial gap.
+        early = replace(early, arms={}, polled_at=arm_time,
+                        spots={"BTC": Spot(D(9996), arm_time), "ETH": Spot(D("1000.3"), arm_time)})
+        key = (early.markets["BTC"].ticker, "Up")
+        arms = advance_arms(early, settings, arm_time)
+        self.assertEqual((arms[key].target_delta, arms[key].anchor_delta, arms[key].gap_cents),
+                         (D("-.040"), D(".030"), 11))
+        self.assertNotIn(key, advance_arms(early, normal, arm_time))
+
+        def set_spot(snap, coin, price):
+            return replace(snap, spots={**snap.spots, coin: replace(snap.spots[coin], price=D(price))})
+
+        for bad in (set_spot(early, "BTC", "9996.01"), set_spot(early, "ETH", "1000.3001"),
+                    set_spot(early, "ETH", "999.7499"), change_market(early, "ETH", book=Book(D(49), D(50)))):
+            self.assertNotIn(key, advance_arms(bad, settings, arm_time))
+        self.assertIn(key, advance_arms(set_spot(early, "ETH", "999.75"), settings, arm_time))
+        # Even a configured 1¢ divergence still needs a full 1¢ under the expanded profile.
+        floor = replace(settings, min_divergence_cents=1, anchor_min_cents=38)
+        for quote, allowed in (("39.99", False), ("40", True)):
+            snap = change_market(early, "ETH", book=Book(D(quote), 99 - D(quote)))
+            self.assertEqual(key in advance_arms(snap, floor, arm_time), allowed)
+
+        anchor_bars = tuple(replace(t, price=D(p)) for t, p in
+                            zip(later.samples["ETH"], ("1000.26", "1000.28", "1000.30")))
+        later = replace(set_spot(later, "ETH", "1000.3"), arms=arms,
+                        samples={**later.samples, "ETH": anchor_bars})
+        decision = assess(later, settings, False, NOW)
+        self.assertEqual((decision.evaluation.signal.target.coin, decision.plan.entry_cents), ("BTC", 44))
+        self.assertIsNone(assess(later, normal, False, NOW).plan)
+        for price in ("1000", "999.99", "1000.301"):
+            with self.subTest(anchor=price):
+                bad = set_spot(later, "ETH", price)
+                self.assertIsNone(assess(bad, settings, False, NOW).plan)
+                tracker = FadeTracker(lambda: settings)
+                tracker.arms = dict(arms)
+                tracker.on_tick(later.markets["ETH"], later.spots["ETH"], bad.spots["ETH"])
+                self.assertNotIn(key, tracker.arms)
+        self.assertNotIn(key, advance_arms(set_spot(later, "ETH", "1000.301"), settings, NOW))
+        for index in range(3):
+            bad_bars = list(anchor_bars)
+            bad_bars[index] = replace(bad_bars[index], price=D("999.99"))
+            bad = replace(later, samples={**later.samples, "ETH": tuple(bad_bars)})
+            self.assertIsNone(assess(bad, settings, False, NOW).plan)
+        for bad in (replace(later, arms={}), set_spot(later, "BTC", "10000"),
+                    change_market(later, "BTC", book=Book(D(43), D(54), D(10), D(10))),
+                    change_market(later, "BTC", book=Book(D(43), D(55), D(3), D(10))),
+                    change_market(later, "ETH", book=Book(D(47), D(52)))):
+            self.assertIsNone(assess(bad, settings, False, NOW).plan)
+
+    def test_expanded_profile_preserves_eth_stretch_and_down_arming_limits(self):
+        settings = Strategy(expanded_buys=True, arm_max_cents=39, eth_overextended_pct=D(".035"))
+        for coin, side, delta, anchor_delta, gap, qualifies in (
+            ("ETH", "Up", "-.0349", ".01", 11, False),
+            ("ETH", "Up", "-.035", ".01", 11, True),
+            ("BTC", "Down", ".04", "-.01", 12, False),
+            ("BTC", "Down", ".05", "-.01", 11, False),
+            ("BTC", "Down", ".05", "-.030", 12, False),
+            ("BTC", "Down", ".05", "-.025", 12, True),
+        ):
+            with self.subTest(coin=coin, side=side, delta=delta, anchor=anchor_delta, gap=gap):
+                other = "BTC" if coin == "ETH" else "ETH"
+                snap = snapshot()
+                target = Book(D(39), D(60)) if side == "Up" else Book(D(60), D(39))
+                ref = D(39 + gap)
+                anchor = Book(ref, 99 - ref) if side == "Up" else Book(99 - ref, ref)
+                snap = change_market(change_market(snap, coin, book=target), other, book=anchor)
+                snap = replace(snap, spots={
+                    name: Spot(snap.markets[name].strike * (1 + D(pct) / 100), NOW)
+                    for name, pct in ((coin, delta), (other, anchor_delta))
+                })
+                self.assertEqual((snap.markets[coin].ticker, side) in advance_arms(snap, settings, NOW), qualifies)
+
     def test_wider_eth_arm_still_requires_a_later_42_cent_entry(self):
         settings = Strategy(arm_max_cents=39, eth_overextended_pct=D("0.035"))
         arm_time = NOW - timedelta(seconds=20)

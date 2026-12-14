@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 
 LIVE_SETTINGS = (
     "min_divergence_cents", "max_risk_usd", "entry_min_cents",
-    "entry_max_cents", "alerts_enabled",
+    "entry_max_cents", "alerts_enabled", "expanded_buys",
 )
 
 
@@ -60,6 +60,7 @@ class Strategy:
     anchor_max_cents: int = 58
     min_remaining_seconds: int = 240
     max_remaining_seconds: int = 810
+    expanded_buys: bool = False
 
     def __post_init__(self) -> None:
         if not 42 <= self.entry_min_cents <= self.entry_max_cents <= 52:

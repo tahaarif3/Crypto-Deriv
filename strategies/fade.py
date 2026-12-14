@@ -108,12 +108,27 @@ def _macro(snapshot: FadeSnapshot, settings: Strategy) -> bool:
     return min(deltas) > settings.macro_breakout_pct or max(deltas) < -settings.macro_breakout_pct
 
 
+def _anchor_upper_pct(side: str, settings: Strategy) -> Decimal:
+    if side == "Up" and settings.expanded_buys:
+        return settings.anchor_max_pct * Decimal("1.2")
+    return settings.anchor_max_pct
+
+
+def _in_anchor_band(side: str, delta: Decimal, settings: Strategy) -> bool:
+    return -settings.anchor_max_pct <= delta <= _anchor_upper_pct(side, settings)
+
+
 def _eligible_arm(arm: Arm, settings: Strategy) -> bool:
     extension = settings.eth_overextended_pct if arm.coin == "ETH" else settings.btc_overextended_pct
+    minimum_gap = settings.min_divergence_cents
+    if arm.side == "Up" and settings.expanded_buys:
+        minimum_gap = max(1, minimum_gap - 1)
+        if arm.coin == "BTC":
+            extension *= Decimal("0.8")
     anchor_bid = arm.price_cents + arm.gap_cents
-    return (abs(arm.target_delta) >= extension and abs(arm.anchor_delta) <= settings.anchor_max_pct
+    return (abs(arm.target_delta) >= extension and _in_anchor_band(arm.side, arm.anchor_delta, settings)
             and settings.arm_min_cents <= arm.price_cents <= settings.arm_max_cents
-            and arm.gap_cents >= settings.min_divergence_cents
+            and arm.gap_cents >= minimum_gap
             and settings.anchor_min_cents <= anchor_bid <= settings.anchor_max_cents)
 
 
@@ -131,11 +146,11 @@ def advance_arms(snapshot: FadeSnapshot, settings: Strategy, now: datetime) -> d
         spot = snapshot.spots[coin]
         target_delta = distance_pct(target, spot)
         anchor_delta = distance_pct(anchor, snapshot.spots[other])
-        if target_delta == 0 or abs(anchor_delta) > settings.anchor_max_pct:
+        side = "Down" if target_delta > 0 else "Up"
+        if target_delta == 0 or not _in_anchor_band(side, anchor_delta, settings):
             continue
         if (target.close_time - now).total_seconds() < max(240, settings.min_remaining_seconds):
             continue
-        side = "Down" if target_delta > 0 else "Up"
         key = (target.ticker, side)
         old = snapshot.arms.get(key)
         if (old and old.anchor_ticker == anchor.ticker and old.close_time == target.close_time
@@ -166,8 +181,14 @@ def theta_rejection(remaining: float, entry: Decimal, settings: Strategy) -> str
     return None
 
 
-def _weak(side: str, delta: Decimal, tolerance: Decimal) -> bool:
-    return -tolerance <= delta < 0 if side == "Down" else 0 < delta <= tolerance
+def _weak(side: str, delta: Decimal, settings: Strategy) -> bool:
+    return (delta < 0 if side == "Down" else delta > 0) and _in_anchor_band(side, delta, settings)
+
+
+def _momentum_pattern(side: str, settings: Strategy) -> str:
+    if side == "Down":
+        return "two consecutive 5s declines"
+    return "a 5s close above both prior closes" if settings.expanded_buys else "two consecutive 5s increases"
 
 
 def _trigger(snapshot: FadeSnapshot, arm: Arm, target: Market, anchor: Market, settings: Strategy,
@@ -191,20 +212,25 @@ def _trigger(snapshot: FadeSnapshot, arm: Arm, target: Market, anchor: Market, s
     anchor_bid = anchor.book.bid(side)
     if not settings.anchor_min_cents <= anchor_bid <= settings.anchor_max_cents:
         return Evaluation(None, (f"{prefix}. {anchor.coin} {side} bid is outside its reference band.",))
-    if not _weak(side, distance_pct(anchor, snapshot.spots[anchor.coin]), settings.anchor_max_pct):
-        return Evaluation(None, (f"{prefix}. Waiting for {anchor.coin} on the confirming side of its strike.",))
+    if not _weak(side, distance_pct(anchor, snapshot.spots[anchor.coin]), settings):
+        return Evaluation(None, (f"{prefix}. Waiting for {anchor.coin} inside its confirming spot band.",))
     samples = completed_samples(snapshot, target.coin, now)
     anchors = completed_samples(snapshot, anchor.coin, now)
     if (len(samples) != 3 or len(anchors) != 3 or samples[-1].time <= arm.time
             or min(samples[0].time, anchors[0].time) < target.open_time):
         return Evaluation(None, (f"{prefix}. Waiting for three consecutive closed 5s samples and a post-arm move.",))
-    if not all(_weak(side, distance_pct(anchor, tick), settings.anchor_max_pct) for tick in anchors):
+    if not all(_weak(side, distance_pct(anchor, tick), settings) for tick in anchors):
         return Evaluation(None, (f"{prefix}. {anchor.coin} did not confirm across all three 5s samples.",))
     first, second, third = (s.price for s in samples)
-    falling = first > second > third and spot.price <= third
-    rising = first < second < third and spot.price >= third
-    if not (falling if side == "Down" else rising):
-        return Evaluation(None, (f"{prefix}. Waiting for two consecutive 5s moves toward strike.",))
+    if side == "Down":
+        momentum = first > second > third and spot.price <= third
+    elif settings.expanded_buys:
+        momentum = third > max(first, second) and spot.price >= third
+    else:
+        momentum = first < second < third and spot.price >= third
+    pattern = _momentum_pattern(side, settings)
+    if not momentum:
+        return Evaluation(None, (f"{prefix}. Waiting for {pattern} with the latest spot holding that move.",))
     depth = target.book.no_depth if side == "Down" else target.book.yes_depth
     gap = anchor_bid - entry
     next_bar = datetime.fromtimestamp((bucket(now) + 1) * SAMPLE_SECONDS, UTC)
@@ -213,7 +239,7 @@ def _trigger(snapshot: FadeSnapshot, arm: Arm, target: Market, anchor: Market, s
                   target.close_time - timedelta(seconds=max(240, settings.min_remaining_seconds)))
     signal = Signal(target, anchor, side, entry, gap, arm, samples, depth, expires)
     retrace = f"{arm.price_cents:g}¢ to {entry:g}¢"
-    return Evaluation(signal, (f"{target.coin} {side} retraced from {retrace} with two confirmed 5s moves.",))
+    return Evaluation(signal, (f"{target.coin} {side} retraced from {retrace} with {pattern}.",))
 
 
 def evaluate(snapshot: FadeSnapshot, settings: Strategy, now: datetime | None = None) -> Evaluation:
@@ -341,7 +367,8 @@ def make_alert(snapshot, signal, plan, strategy, gold, alert_id: int | None, now
             f"at {discord.utils.format_dt(signal.arm.time, 'T')} → **{number(entry)}¢** trigger "
             f"({number(signal.gap_cents)}¢ current gap).\n"
             f"Theta passed · {theta_text(market.close_time, now, strategy)}\n"
-            f"Velocity passed · {velocity_text(signal.samples)} · {anchor.coin} stayed "
+            f"Velocity passed · {_momentum_pattern(signal.side, strategy)} · {velocity_text(signal.samples)} · "
+            f"{anchor.coin} stayed "
             f"{'below' if signal.side == 'Down' else 'above'} strike"
         ),
         color=discord.Color.green() if signal.side == "Up" else discord.Color.red(),
@@ -377,8 +404,8 @@ def make_alert(snapshot, signal, plan, strategy, gold, alert_id: int | None, now
         ),
         inline=False,
     )
-    tolerance = strategy.anchor_max_pct / 100
-    low, high = anchor.strike * (1 - tolerance), anchor.strike * (1 + tolerance)
+    low = anchor.strike * (1 - strategy.anchor_max_pct / 100)
+    high = anchor.strike * (1 + _anchor_upper_pct(signal.side, strategy) / 100)
     anchor_band = (f"{money(low)} ≤ spot < {money(anchor.strike)}" if signal.side == "Down"
                    else f"{money(anchor.strike)} < spot ≤ {money(high)}")
     late_stop = invalidation_price(entry, 240, market.book.spread)
@@ -418,13 +445,15 @@ class FadeTracker:
         if not self.arms:
             return
         delta = distance_pct(market, tick)
-        tolerance = self.settings().anchor_max_pct
+        settings = self.settings()
         for key, arm in tuple(self.arms.items()):
             if arm.coin == market.coin:
                 invalid = not _still_otm(arm.side, tick.price, market.strike)
             else:
-                was_confirming = previous and _weak(arm.side, distance_pct(market, previous), tolerance)
-                invalid = abs(delta) > tolerance or (was_confirming and not _weak(arm.side, delta, tolerance))
+                was_confirming = previous and _weak(arm.side, distance_pct(market, previous), settings)
+                invalid = not _in_anchor_band(arm.side, delta, settings) or (
+                    was_confirming and not _weak(arm.side, delta, settings)
+                )
             if invalid:
                 del self.arms[key]
 

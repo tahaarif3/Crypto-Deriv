@@ -190,6 +190,10 @@ Each implied ask is 100¢ minus the opposite side’s highest bid. Depth is meas
 
 To watch more potential fades, set `ARM_MAX_CENTS=39` and `ETH_OVEREXTENDED_PCT=0.035` in the bot’s environment and restart it. This lets either coin arm at 24–39¢ with the default lower bound, and lets ETH arm after a 0.035% move from strike. A ping still requires a later poll in the 42–52¢ entry zone with momentum, anchor confirmation, sufficient exit depth and positive modeled value after fees.
 
+**Earlier Up/Yes setups.** Enable `/config expanded_buys:True` to watch both coins for bullish reversals. The required gap at arming drops by one cent (with a 1¢ floor), and BTC can arm at 80% of its usual downside stretch. The anchor may lead above its strike by up to 120% of the usual tolerance. With a 12¢ base gap, a 0.050% BTC stretch and a 0.025% anchor tolerance, those bullish thresholds become 11¢, 0.040% and +0.030%. ETH uses its configured downside stretch.
+
+An Up ping then requires the newest completed five-second close to exceed both previous closes and live spot to hold at or above it. This admits a dip followed by a rebound. All three anchor closes and the current anchor spot must confirm above strike, and the usual time, entry and execution checks still apply. `/config expanded_buys:False` restores the original Up rules. For a fresh installation, the corresponding environment setting is `EXPANDED_BUYS`.
+
 The bot reserves each alert in SQLite before contacting Discord. A confirmed rejection allows a retry while the setup still qualifies. An ambiguous delivery timeout keeps the reservation, so an interrupted send can cost one alert. Old alert buttons continue to work after restart.
 
 ## Late-window pin-to-breakout

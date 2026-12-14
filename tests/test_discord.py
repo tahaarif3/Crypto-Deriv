@@ -242,6 +242,17 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
         await command(call)
         call.followup.send.assert_awaited_once()
 
+    async def test_owner_can_switch_buy_profile_and_persist_it_across_restarts(self):
+        config_command = self.bot.tree.get_command("config").callback
+        for enabled in (True, False):
+            call = interaction()
+            await config_command(call, expanded_buys=enabled)
+            self.assertIs(self.bot.strategy.expanded_buys, enabled)
+            saved = self.config.strategy.with_saved_settings(await self.bot.db.get_config())
+            self.assertEqual(saved, replace(self.config.strategy, expanded_buys=enabled))
+            embed = call.followup.send.await_args.kwargs["embed"]
+            self.assertIn(f"`expanded_buys`  {str(enabled).lower()}", embed.description)
+
     async def test_gates_and_manual_trade_commands(self):
         self.bot.strategy = replace(self.bot.strategy, alerts_enabled=False)
         paused = await self.bot.fade.scan_embed()

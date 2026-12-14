@@ -372,20 +372,23 @@ def register_commands(bot: ScannerBot) -> None:
 
     @bot.tree.command(description="Inspect live thresholds or save new alert settings.")
     @app_commands.describe(
-        min_divergence_cents="Minimum same-side gap when arming the initial divergence",
+        min_divergence_cents="Base arming gap in cents. Expanded buys can arm one cent closer.",
         entry_min_cents="Lower bound of the near-ATM executable trigger (42–52¢)",
         entry_max_cents="Upper bound of the near-ATM executable trigger (42–52¢)",
         max_risk_usd="Maximum modeled entry cost including fees",
         alerts_enabled="Enable or pause automatic Discord pings",
+        expanded_buys="Use earlier Up/Yes fade signals for BTC and ETH",
     )
     async def config(
         interaction: discord.Interaction, min_divergence_cents: int | None = None, max_risk_usd: float | None = None,
         entry_min_cents: int | None = None, entry_max_cents: int | None = None, alerts_enabled: bool | None = None,
+        expanded_buys: bool | None = None,
     ):
         await interaction.response.defer(ephemeral=True, thinking=True)
         changes = {
             "min_divergence_cents": min_divergence_cents, "max_risk_usd": max_risk_usd,
             "entry_min_cents": entry_min_cents, "entry_max_cents": entry_max_cents, "alerts_enabled": alerts_enabled,
+            "expanded_buys": expanded_buys,
         }
         changes = {name: value for name, value in changes.items() if value is not None}
         async with bot.settings_lock:
@@ -401,9 +404,13 @@ def register_commands(bot: ScannerBot) -> None:
         embed.add_field(
             name="Watch and trigger",
             value=f"Arm at {settings.arm_min_cents}–{settings.arm_max_cents}¢, then wait for a retrace to "
-                  f"{settings.entry_min_cents}–{settings.entry_max_cents}¢ with three directional 5s samples.",
+                  f"{settings.entry_min_cents}–{settings.entry_max_cents}¢ and confirmed spot momentum.",
             inline=False,
         )
+        if settings.expanded_buys:
+            embed.add_field(name="Up/Yes confirmation", value="The newest five-second close must exceed both "
+                            "previous closes and spot must still hold that price. The anchor must stay above strike.",
+                            inline=False)
         embed.add_field(
             name="Time and liquidity",
             value=f"{settings.min_remaining_seconds}–{min(810, settings.max_remaining_seconds)}s to close · "

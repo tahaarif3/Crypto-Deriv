@@ -14,7 +14,7 @@ import aiohttp
 from config import collection_config
 from database import Database
 from market import (
-    COINS, MAX_BOOK_AGE_SECONDS, MAX_SPOT_AGE_SECONDS, SAMPLE_SECONDS, SERIES, WINDOW_SECONDS,
+    DATASET_COINS, MAX_BOOK_AGE_SECONDS, MAX_SPOT_AGE_SECONDS, SAMPLE_SECONDS, SERIES, WINDOW_SECONDS,
     MarketScanner, Snapshot, _retry_after, _timestamp, optional_number,
 )
 from ml.windows import backfill_windows, track_windows
@@ -40,7 +40,7 @@ def contract(row, coin):
     ticker = row["ticker"]
     start = int(_timestamp(row["open_time"]).timestamp())
     end = int(_timestamp(row["close_time"]).timestamp())
-    if (not ticker.startswith(SERIES[coin] + "-") or end - start != WINDOW_SECONDS
+    if (coin not in DATASET_COINS or not ticker.startswith(SERIES[coin] + "-") or end - start != WINDOW_SECONDS
             or row.get("strike_type") not in (None, "greater", "greater_or_equal")):
         raise ValueError(f"Unexpected 15-minute contract: {ticker}")
     status = row["status"]
@@ -80,7 +80,10 @@ def sample(m, source, at, *, spot=None, bid=None, ask=None, errors=(), **values)
 
 def live_rows(snap: Snapshot, now: float):
     contracts, rows = [], []
+    ticker_spots = snap.spots if snap.dataset_spots is None else snap.dataset_spots
     for coin, market in snap.markets.items():
+        if coin not in DATASET_COINS:
+            continue
         start, end = int(market.open_time.timestamp()), int(market.close_time.timestamp())
         if not start <= now < end or end - start != WINDOW_SECONDS:
             continue
@@ -88,8 +91,9 @@ def live_rows(snap: Snapshot, now: float):
                  strike_usd=float(market.strike), strike_type=market.strike_type, result=None,
                  settlement_price_usd=None, settled_at=None, checked_at=now)
         contracts.append(m)
-        spot, book = snap.spots.get(coin), market.book
-        book_ts = snap.polled_at.timestamp() if snap.polled_at else None
+        spot, book = ticker_spots.get(coin), market.book
+        book_time = market.book_time or snap.polled_at
+        book_ts = book_time.timestamp() if book_time else None
         spot_ts = spot.time.timestamp() if spot else None
         errors = []
         if book_ts is None or not 0 <= now - book_ts <= MAX_BOOK_AGE_SECONDS or book_ts < start:
@@ -204,7 +208,7 @@ class PublicData:
 async def backfill(db, api, start, end):
     cutoff = _timestamp((await api.get("/historical/cutoff"))["market_settled_ts"]).timestamp()
     count = 0
-    for coin in COINS:
+    for coin in DATASET_COINS:
         markets = {}
         for archived in (False, True):
             if archived and start >= cutoff:
@@ -229,7 +233,7 @@ async def backfill(db, api, start, end):
             LOG.info("%s through %s: %d contracts, %d/%d usable minutes", coin, datetime.fromtimestamp(right, UTC),
                      len(group), sum(r["quality"] == "ok" for r in rows), len(rows))
             await asyncio.sleep(0.12)
-    expected = (end - start) // WINDOW_SECONDS * len(COINS)
+    expected = (end - start) // WINDOW_SECONDS * len(DATASET_COINS)
     if count < expected:
         LOG.warning("Found %s/%s expected contract windows", count, expected)
     if not count:
@@ -239,7 +243,7 @@ async def backfill(db, api, start, end):
 async def _repair_market_range(db, api, start, end):
     """Discover missing markets and refresh incomplete results using the exchange's own listings."""
     resolved = await db.resolved_market_windows(start, end)
-    for coin in COINS:
+    for coin in DATASET_COINS:
         missing = {ts for ts in range(start, end, WINDOW_SECONDS) if (coin, ts) not in resolved}
         if not missing:
             continue
@@ -336,7 +340,7 @@ async def track_settlements(db, base_url):
 
 
 async def live(db, base_url, seconds):
-    scanner = MarketScanner(base_url)
+    scanner = MarketScanner(base_url, coins=DATASET_COINS)
     async with asyncio.TaskGroup() as group:
         workers = [group.create_task(task) for task in (
             scanner.run(), sample_live(db, scanner), track_settlements(db, base_url), track_windows(db))]

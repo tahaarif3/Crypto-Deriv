@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 
 import aiohttp
 
-from market import COINS, WINDOW_SECONDS
+from market import DATASET_COINS, WINDOW_SECONDS
 
 LOG = logging.getLogger(__name__)
 PRODUCTS_URL = "https://api.exchange.coinbase.com/products"
@@ -86,11 +86,11 @@ async def backfill_windows(db, api, start, end):
         return total
 
     # A failed request for one coin must allow the other coin to finish persisting its pages.
-    outcomes = await asyncio.gather(*(collect_coin(coin) for coin in COINS), return_exceptions=True)
+    outcomes = await asyncio.gather(*(collect_coin(coin) for coin in DATASET_COINS), return_exceptions=True)
     for outcome in outcomes:
         if isinstance(outcome, BaseException):
             raise outcome
-    return dict(zip(COINS, outcomes, strict=True))
+    return dict(zip(DATASET_COINS, outcomes, strict=True))
 
 
 async def _watch_coin(db, api, coin):
@@ -128,5 +128,5 @@ async def track_windows(db):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
         api = PublicData(session, PRODUCTS_URL)
         async with asyncio.TaskGroup() as group:
-            for coin in COINS:
+            for coin in DATASET_COINS:
                 group.create_task(_watch_coin(db, api, coin), name=f"ohlc-{coin.lower()}")

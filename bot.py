@@ -15,12 +15,12 @@ from discord import app_commands
 from alerts import check_alert_headers, money, number, record_alert_response
 from config import Config, load_config
 from database import Database
+from delivery import ScalpDelivery, destination
 from fees import fill_price
-from market import COINS, ET, MarketScanner, Snapshot, completed_samples
+from market import COINS, ET, MarketScanner
 from ml.collect import sample_live, track_settlements
 from ml.export_windows import export_windows
 from ml.windows import track_windows
-from strategies import fade, lotto
 
 LOG = logging.getLogger("crypto_scanner.discord")
 
@@ -30,7 +30,7 @@ def metric_text(stats) -> str:
         f"{stats['completed']} completed · {stats['wins']} wins · {stats['win_rate']:.1f}% win rate\n"
         f"Gross {money(stats['gross'], signed=True)} · fees {money(stats['fees'])} · "
         f"net **{money(stats['net'], signed=True)}**\n"
-        f"Net at standard {money(stats['net_standard'], signed=True)} · at Gold {money(stats['net_gold'], signed=True)}\n"
+        f"Robinhood net at standard {money(stats['net_standard'], signed=True)} · at Gold {money(stats['net_gold'], signed=True)}\n"
         f"Avg win {money(stats['average_winner'], signed=True)} · avg loss {money(stats['average_loser'], signed=True)} · "
         f"expectancy {money(stats['expectancy'], signed=True)} / trade"
     )
@@ -108,19 +108,21 @@ class AlertActions(discord.ui.View):
 
     async def alert_for(self, interaction):
         message = interaction.message
-        if (message is None or message.channel.id != self.client.config.channel_id
+        if (message is None
                 or message.author.id != self.client.user.id or not message.embeds):
             raise ValueError("This alert could not be identified.")
         footer = message.embeds[0].footer.text or ""
-        raw_id = footer.split(" · ", 1)[0].removeprefix(fade.ALERT_PREFIX)
+        raw_id = footer.split(" · ", 1)[0].removeprefix("Alert #")
         if not raw_id.isdecimal():
             raise ValueError("This alert is missing its journal ID.")
         alert = await self.client.db.get_alert(int(raw_id))
         if not alert or alert["message_id"] not in (None, message.id):
             raise ValueError("This message does not match a stored alert.")
         if alert["message_id"] is None:
+            if message.channel.id != destination(self.client):
+                raise ValueError("This message is outside the configured scalp channel.")
             # A delivered message is proof of delivery after an interrupted send.
-            await self.client.db.mark_sent(alert["id"], message.id)
+            await self.client.db.mark_sent(alert["id"], message.id, now=message.created_at.timestamp())
         return alert
 
     @discord.ui.button(label="Log Entry", emoji="✅", style=discord.ButtonStyle.success, custom_id="crypto15:entry")
@@ -151,24 +153,16 @@ class ScannerBot(discord.Client):
         self.strategy = config.strategy
         self.settings_lock = asyncio.Lock()
         self.db = Database(config.database_path)
-        self.fade = fade.FadeDelivery(self, AlertActions)
-        self.lotto = lotto.LottoDelivery(self)
-        self.strategies = (self.fade, self.lotto)
-        self.scanner = MarketScanner(
-            config.kalshi_base_url, on_tick=self.fade.tracker.on_tick,
-            on_reset=self.fade.tracker.reset,
-        )
+        self.scanner = MarketScanner(config.kalshi_base_url)
+        self.scalp = ScalpDelivery(self, AlertActions)
         self.tree = OwnerTree(self)
         register_commands(self)
-        if self.lotto.channel_id:
-            self.lotto.register_command()
         self.workers: list[asyncio.Task] = []
         self.started = datetime.now(UTC)
 
     async def setup_hook(self):
         await self.db.open()
         self.strategy = self.config.strategy.with_saved_settings(await self.db.get_config())
-        await self.db.observe_signal(None)
         self.add_view(AlertActions(self))
         await self.tree.sync()
         self.workers.append(asyncio.create_task(self.scan_forever(), name="market-feeds"))
@@ -177,9 +171,7 @@ class ScannerBot(discord.Client):
             self.workers.append(asyncio.create_task(
                 track_settlements(self.db, self.config.kalshi_base_url), name="ml-settlements"))
             self.workers.append(asyncio.create_task(track_windows(self.db), name="spot-windows"))
-        for strategy in self.strategies:
-            for worker in strategy.workers():
-                self.workers.append(asyncio.create_task(worker, name=f"{strategy.name}-{worker.__name__}"))
+        self.workers.append(asyncio.create_task(self.scalp.deliver_forever(), name="scalp-delivery"))
 
     async def close(self):
         for task in self.workers:
@@ -194,17 +186,10 @@ class ScannerBot(discord.Client):
     async def on_ready(self):
         LOG.info("Connected as %s", self.user)
 
-    def on_poll(self, snap: Snapshot, now: datetime):
-        for strategy in self.strategies:
-            try:
-                strategy.on_poll(snap, now)
-            except Exception:
-                LOG.exception("%s poll failed", strategy.name)
-
     async def scan_forever(self):
         while True:
             try:
-                await self.scanner.run(self.fade.observe_snapshot, on_poll=self.on_poll)
+                await self.scanner.run(self.scalp.on_snapshot)
             except Exception:
                 LOG.exception("Scanner stopped unexpectedly; restarting")
             await asyncio.sleep(5)
@@ -212,18 +197,18 @@ class ScannerBot(discord.Client):
     async def trade_receipt(self, trade_id):
         row = await self.db.get_trade(trade_id)
         return (
-            f"Paper / manual journal · **#{trade_id} {row['coin']} {row['side']}** · {row['status']}\n"
+            f"Manual journal (Robinhood fee estimate) · **#{trade_id} {row['coin']} {row['side']}** · {row['status']}\n"
             f"{row['contracts']} entered at {number(row['entry_cents'])}¢ · {row['remaining']} open\n"
-            f"Gross on exited lots {money(row['gross'], signed=True)} · fees paid {money(row['fees'])} · "
+            f"Gross on exited lots {money(row['gross'], signed=True)} · estimated fees {money(row['fees'])} · "
             f"net to date {money(row['net'], signed=True)}"
         )
 
 
 def register_commands(bot: ScannerBot) -> None:
-    @bot.tree.command(description="Inspect current BTC and ETH markets and the divergence gates.")
+    @bot.tree.command(description="Preview FLIP and SURGE eligibility on BTC, ETH, SOL and XRP without sending an alert.")
     async def scan(interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
-        await interaction.followup.send(embed=await bot.fade.scan_embed(), ephemeral=True)
+        await interaction.followup.send(embed=await bot.scalp.scan_embed(), ephemeral=True)
 
     @bot.tree.command(description="Download completed BTC and ETH 15-minute windows as a private CSV.")
     @app_commands.describe(days="Days to include, from 1 to 30 (default 1)")
@@ -241,64 +226,36 @@ def register_commands(bot: ScannerBot) -> None:
 
     @bot.tree.command(description="Show market feed health, alert delivery and active fee assumptions.")
     async def status(interaction: discord.Interaction):
-        snap = bot.fade.snapshot()
         now = datetime.now(UTC)
-        strategy = bot.strategy
-        embed = discord.Embed(title="Scanner status", timestamp=now)
-        kalshi = discord.utils.format_dt(snap.polled_at, "R") if snap.polled_at else "waiting"
-        embed.add_field(name="Kalshi · last completed poll", value=kalshi, inline=False)
-        ticks = []
+        snap = bot.scanner.snapshot(now)
+        embed = discord.Embed(title="Scalp scanner status", description=bot.scalp.status(), timestamp=now)
+        polled = discord.utils.format_dt(snap.polled_at, "R") if snap.polled_at else "waiting"
+        embed.add_field(name="Last Kalshi poll", value=polled, inline=False)
         for coin in COINS:
             spot = snap.spots.get(coin)
             age = f"{(now - spot.time).total_seconds():.1f}s ago" if spot else "waiting"
-            ticks.append(f"{coin} {age}")
-        embed.add_field(name="Coinbase · latest trades", value=" · ".join(ticks), inline=False)
-        for coin in COINS:
-            state = [fade.arms_text(snap, coin), f"5s velocity · {fade.velocity_text(completed_samples(snap, coin, now))}"]
             market = snap.markets.get(coin)
-            if market:
-                state.append(f"Theta · {fade.theta_text(market.close_time, now, strategy)}")
-            embed.add_field(name=coin, value="\n".join(state), inline=False)
-        check = fade.assess(snap, strategy, bot.config.gold, now)
-        if check.plan:
-            signal, plan = check.evaluation.signal, check.plan
-            eligibility = (
-                f"{signal.target.coin} {signal.side} at {number(signal.entry_cents)}¢ · "
-                f"spread {number(signal.target.book.spread)}¢ · {number(signal.bid_depth)} on the exit bid "
-                f"for {plan.contracts} contracts\nConditional settlement EV {money(plan.settlement_ev_usd, signed=True)} · "
-                f"net at anchor bid {money(plan.convergence_pnl.net, signed=True)} · stop {number(plan.stop_cents)}¢"
-            )
-        else:
-            eligibility = "\n".join(check.reasons)
-        embed.add_field(name="Current setup", value=eligibility[:1024] or "Waiting for markets", inline=False)
-        if snap.errors:
-            embed.add_field(name="Feed issues", value="\n".join(map(str, snap.errors.values()))[:1024], inline=False)
-        mode = "enabled" if bot.strategy.alerts_enabled else "paused"
-        embed.add_field(name=f"Alerts {mode}", value=bot.fade.status, inline=False)
-        if bot.lotto.channel_id:
-            lotto_status = f"<#{bot.lotto.channel_id}>\n" + "\n".join(f"{coin} · {bot.lotto.status[coin]}" for coin in COINS)
-        else:
-            lotto_status = "Disabled · set a dedicated lotto channel ID to enable."
-        embed.add_field(name="Lotto alerts", value=lotto_status, inline=False)
-        embed.add_field(name="ML collection", value="5s snapshots, 15-minute OHLC and Kalshi settlements · /dataset"
-                        if bot.config.ml_collection_enabled else "Disabled", inline=False)
-        tier = "Gold" if bot.config.gold else "standard"
-        embed.add_field(name="Journal", value=f"Manual fills · {tier} fee model", inline=False)
-        embed.add_field(name="Process started", value=discord.utils.format_dt(bot.started, "R"))
+            detail = snap.errors.get(coin) or (market.ticker if market else "Waiting for contract")
+            span = number(snap.range_60s.get(coin))
+            velocity = number(snap.velocity_30s.get(coin))
+            embed.add_field(name=coin, value=f"{detail} · Coinbase {age}\n60s range {span} USD · "
+                            f"30s change {velocity} USD", inline=False)
+        embed.set_footer(text="Alert only · conservative Kalshi taker fees on entry and exit · "
+                         f"risk cap {money(bot.strategy.max_risk_usd)}")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @bot.tree.command(name="log", description="Journal a paper/manual fill or settlement. Use trade_id to close an open position.")
     @app_commands.describe(
         coin="Coin for a new entry", side="Up = Yes; Down = No",
         contracts="Entry quantity, or quantity to close (defaults to all remaining on close)",
-        entry_cents="Actual entry price in cents, e.g. 26", exit_cents="Actual sale price in cents",
+        entry_cents="Actual entry price in cents, e.g. 50", exit_cents="Actual sale price in cents",
         settled_win="For settlement only: True for a win, False for a loss",
         notes="Optional journal note", ticker="Optional Kalshi ticker for a new trade",
         trade_id="ID from /history for a partial exit, full exit or settlement",
     )
     async def log_fill(
         interaction: discord.Interaction,
-        coin: Literal["BTC", "ETH"] | None = None, side: Literal["Up", "Down"] | None = None,
+        coin: Literal["BTC", "ETH", "SOL", "XRP"] | None = None, side: Literal["Up", "Down"] | None = None,
         contracts: app_commands.Range[int, 1, 2147483647] | None = None,
         entry_cents: float | None = None, exit_cents: float | None = None,
         settled_win: bool | None = None, notes: str = "", ticker: str | None = None, trade_id: int | None = None,
@@ -331,10 +288,10 @@ def register_commands(bot: ScannerBot) -> None:
             embed.add_field(name="All completed positions", value=metric_text(total), inline=False)
         embed.add_field(
             name="Journal totals",
-            value=f"{total['open']} positions open · fees paid across all entries and exits {money(total['fees_paid'])}",
+            value=f"{total['open']} positions open · estimated fees across all entries and exits {money(total['fees_paid'])}",
             inline=False,
         )
-        embed.set_footer(text="Gross, net and win rate above use fully closed positions. Actual net uses the tier recorded at entry.")
+        embed.set_footer(text="Completed positions only. Estimated fees use the Robinhood tier recorded at entry.")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     @bot.tree.command(description="Summarize alerts, journal activity and closed-position P&L for today's Eastern session.")
@@ -347,7 +304,7 @@ def register_commands(bot: ScannerBot) -> None:
         embed.add_field(
             name="Session activity",
             value=f"{stats['sent']} alerts · {stats['skipped']} marked skipped · {stats['open']} positions currently open\n"
-                  f"Fees paid on today's orders {money(stats['fees_paid'])}",
+                  f"Estimated fees on today's orders {money(stats['fees_paid'])}",
             inline=False,
         )
         await interaction.followup.send(embed=embed, ephemeral=True)
@@ -367,57 +324,34 @@ def register_commands(bot: ScannerBot) -> None:
                 f"{row['remaining']:>4} {number(row['entry_cents']):>6} {money(row['net'], signed=True):>9}   {row['status']}"
             )
         embed = discord.Embed(title=f"Recent journal · {len(rows)} positions", description="```\n" + "\n".join(lines) + "\n```")
-        embed.set_footer(text="Net includes proceeds on exited lots and all fees paid to date.")
+        embed.set_footer(text="Net includes proceeds on exited lots and all estimated fees to date.")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @bot.tree.command(description="Inspect live thresholds or save new alert settings.")
+    @bot.tree.command(description="Inspect scalp rules, pause alerts or set the flat $2–$5 risk cap.")
     @app_commands.describe(
-        min_divergence_cents="Base arming gap in cents. Expanded buys can arm one cent closer.",
-        entry_min_cents="Lower bound of the near-ATM executable trigger (42–52¢)",
-        entry_max_cents="Upper bound of the near-ATM executable trigger (42–52¢)",
-        max_risk_usd="Maximum modeled entry cost including fees",
+        max_risk_usd="Maximum modeled entry cost including a conservative fee allowance",
         alerts_enabled="Enable or pause automatic Discord pings",
-        expanded_buys="Use earlier Up/Yes fade signals for BTC and ETH",
     )
-    async def config(
-        interaction: discord.Interaction, min_divergence_cents: int | None = None, max_risk_usd: float | None = None,
-        entry_min_cents: int | None = None, entry_max_cents: int | None = None, alerts_enabled: bool | None = None,
-        expanded_buys: bool | None = None,
-    ):
+    async def config(interaction: discord.Interaction, max_risk_usd: app_commands.Range[float, 2, 5] | None = None,
+                     alerts_enabled: bool | None = None):
         await interaction.response.defer(ephemeral=True, thinking=True)
-        changes = {
-            "min_divergence_cents": min_divergence_cents, "max_risk_usd": max_risk_usd,
-            "entry_min_cents": entry_min_cents, "entry_max_cents": entry_max_cents, "alerts_enabled": alerts_enabled,
-            "expanded_buys": expanded_buys,
-        }
+        changes = {"max_risk_usd": max_risk_usd, "alerts_enabled": alerts_enabled}
         changes = {name: value for name, value in changes.items() if value is not None}
         async with bot.settings_lock:
-            settings = bot.strategy
             if changes:
-                settings = settings.with_updates(changes)
+                settings = bot.strategy.with_updates(changes)
                 values = settings.as_strings()
-                await bot.db.set_config({name: values[name] for name in changes})
+                await bot.db.set_config({f"scalp_{name}": values[name] for name in changes})
                 bot.strategy = settings
-                bot.fade.updated.set()
-        embed = discord.Embed(title="Live configuration saved" if changes else "Live configuration")
-        embed.description = "\n".join(f"`{name}`  {value}" for name, value in settings.as_strings().items())
-        embed.add_field(
-            name="Watch and trigger",
-            value=f"Arm at {settings.arm_min_cents}–{settings.arm_max_cents}¢, then wait for a retrace to "
-                  f"{settings.entry_min_cents}–{settings.entry_max_cents}¢ and confirmed spot momentum.",
-            inline=False,
-        )
-        if settings.expanded_buys:
-            embed.add_field(name="Up/Yes confirmation", value="The newest five-second close must exceed both "
-                            "previous closes and spot must still hold that price. The anchor must stay above strike.",
-                            inline=False)
-        embed.add_field(
-            name="Time and liquidity",
-            value=f"{settings.min_remaining_seconds}–{min(810, settings.max_remaining_seconds)}s to close · "
-                  f"35¢ minimum inside 10 minutes · target spread ≤ {settings.max_spread_cents}¢ · "
-                  "exit-side top bid must cover the modeled position.",
-            inline=False,
-        )
+                bot.scalp.updated.set()
+        embed = discord.Embed(title="Scalp configuration saved" if changes else "Scalp configuration",
+                              description=f"{bot.scalp.status()}\nFlat risk cap {money(bot.strategy.max_risk_usd)}.")
+        embed.add_field(name="FLIP", value="02:00–12:30 left · ask 45–58¢ · cross and two 5s advances.", inline=False)
+        embed.add_field(name="SURGE", value="03:30–11:30 left · ask 60–75¢ · ≥0.05% past strike · "
+                        "three 5s advances and confirming 30s move.", inline=False)
+        embed.add_field(name="Liquidity and limits", value="≥$250 at both best prices · spread ≤2¢ BTC/ETH "
+                        "or ≤3¢ SOL/XRP · 60s range must cover modeled +14¢ move.\n"
+                        "One per coin per contract window · four total per rolling 15 minutes.", inline=False)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
 

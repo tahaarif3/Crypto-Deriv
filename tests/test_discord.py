@@ -17,24 +17,22 @@ from aiohttp.test_utils import TestServer
 
 from bot import AlertActions, ScannerBot
 from config import Config, Strategy
-from market import Book, Market, Spot
-from strategies.fade import FadeSnapshot as Snapshot, advance_arms
+from delivery import destination
+from market import Book, Market, Spot, Snapshot
 
 
-def live_snapshot(now):
-    opened, closes = now - timedelta(minutes=5), now + timedelta(minutes=10)
-    btc = Market("BTC", "KXBTC15M-T", D(10000), opened, closes, D(25000), Book(D(44), D(55), D(19), D(12)))
-    eth = Market("ETH", "KXETH15M-T", D(1000), opened, closes, D(2500), Book(D(73), D(25), D(10), D(11)))
-    earlier = now - timedelta(seconds=25)
-    cheap = Snapshot({"BTC": btc, "ETH": eth}, {"BTC": Spot(D(9999), earlier), "ETH": Spot(D(1001), earlier)}, {}, earlier)
-    arms = advance_arms(cheap, Strategy(), earlier)
-    eth = replace(eth, book=Book(D(55), D(43), D(10), D(7)))
-    samples = {
-        "BTC": tuple(Spot(D(9999), now - timedelta(seconds=s)) for s in (15, 10, 5)),
-        "ETH": tuple(Spot(D(p), now - timedelta(seconds=s))
-                     for p, s in (("1000.8", 15), ("1000.6", 10), ("1000.4", 5))),
-    }
-    return Snapshot({"BTC": btc, "ETH": eth}, {"BTC": Spot(D(9999), now), "ETH": Spot(D("1000.3"), now)}, {}, now, samples=samples, arms=arms)
+def live_snapshot(now, *coins):
+    markets, spots, samples = {}, {}, {}
+    for coin in coins:
+        spread = 2 if coin == "BTC" else 1
+        markets[coin] = Market(coin, f"KX{coin}15M-T", D(1000), now - timedelta(minutes=5),
+                               now + timedelta(minutes=10), D(0),
+                               Book(D(50 - spread), D(50), D(1000), D(1000)), book_time=now)
+        spots[coin] = Spot(D(1002), now)
+        samples[coin] = tuple(Spot(D(x), now - timedelta(seconds=63 - i * 5))
+                              for i, x in enumerate([999] * 11 + [1001, 1002]))
+    return Snapshot(markets, spots, {}, now, samples, dict.fromkeys(coins, D(10)),
+                    {coin: D(x) for coin, x in zip(coins, (1, 2, 4, 3))})
 
 
 def interaction(user_id=2, interaction_id=880001):
@@ -58,11 +56,17 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.bot.close)
         # Freeze within one UTC sample interval, away from its rollover during an async test.
         self.now = datetime.fromtimestamp(int(datetime.now(UTC).timestamp()) // 5 * 5 + 2, UTC)
-        clock = patch("strategies.fade.datetime", wraps=datetime)
-        clock.start().now.return_value = self.now
+        clock = patch("delivery._now")
+        clock.start().return_value = self.now
         self.addCleanup(clock.stop)
-        self.snapshot = live_snapshot(self.now)
-        self.bot.fade.snapshot = Mock(return_value=self.snapshot)
+        self.snapshot = live_snapshot(self.now, "ETH")
+        self.bot.scanner.snapshot = Mock(return_value=self.snapshot)
+        self.bot.is_ready = Mock(return_value=True)
+        self.route = Mock(spec=discord.TextChannel)
+        self.route.id, self.route.name = 1, "15min-scalp"
+        self.route.is_news.return_value = False
+        self.route.permissions_for.return_value = discord.Permissions.all()
+        self.bot.get_channel = Mock(return_value=self.route)
         self.channel = Mock()
         self.channel.send = AsyncMock(return_value=SimpleNamespace(id=982))
         self.bot.get_partial_messageable = Mock(return_value=self.channel)
@@ -77,27 +81,17 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(id=982)
 
         self.channel.send.side_effect = send_message
-        self.bot.fade.tracker.arms = dict(self.snapshot.arms)
-        await self.bot.fade.observe_snapshot(self.snapshot)
-        self.assertIn("· TRADE", (await self.bot.fade.scan_embed()).title)
-        await self.bot.fade.send_if_qualified()
-        await self.bot.fade.send_if_qualified()
+        preview = await self.bot.scalp.scan_embed()
+        self.assertIn("FLIP qualified", preview.fields[1].value)
+        await self.bot.scalp.process()
+        await self.bot.scalp.process()
         self.channel.send.assert_awaited_once()
         args, kwargs = self.channel.send.call_args
         self.assertEqual(args, ("<@2>",))
         embed = kwargs["embed"]
-        self.assertEqual(embed.color, discord.Color.red())
-        self.assertIn("Down", embed.title)
-        self.assertIn("$1.84", embed.fields[3].value)
-        self.assertIn("26¢", embed.description)
-        self.assertIn("Velocity passed", embed.description)
-        self.assertIn("Theta passed", embed.description)
-        self.assertIn("exit bid depth 7", embed.fields[1].value)
-        self.assertIn("Settlement EV", embed.fields[3].value)
-        self.assertIn("anchor bid", embed.fields[3].value)
-        self.assertIn("stop at signal time", embed.fields[5].value)
+        self.assertIn("[FLIP] ETH Yes", embed.title)
         self.assertTrue(kwargs["view"].is_finished())
-        self.assertIn("NO TRADE", (await self.bot.fade.scan_embed()).title)
+        self.assertIn("suppressed", (await self.bot.scalp.scan_embed()).fields[1].value)
 
         call = interaction()
         call.message = SimpleNamespace(channel=SimpleNamespace(id=1), author=SimpleNamespace(id=99), id=982, embeds=[embed])
@@ -116,9 +110,9 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
         await restored.entry.callback(call)
         modal = call.response.send_modal.await_args.args[0]
         self.assertEqual(modal.ticker.default, "KXETH15M-T")
-        self.assertEqual(modal.side.default, "Down")
+        self.assertEqual(modal.side.default, "Up")
         self.assertEqual(modal.size.default, "4")
-        self.assertEqual(modal.price.default, "44")
+        self.assertEqual(modal.price.default, "49")
         await modal.on_submit(call)
         self.assertEqual((await replacement.db.history())[0]["remaining"], 4)
         await restored.skip.callback(call)
@@ -127,10 +121,10 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_definitive_delivery_failure(self):
         self.channel.send.side_effect = discord.HTTPException(SimpleNamespace(status=403, reason="Forbidden"), "")
-        with self.assertRaises(discord.HTTPException):
-            await self.bot.fade.send_if_qualified()
+        with self.assertLogs("crypto_scanner.delivery", level="ERROR"):
+            await self.bot.scalp.process()
         window = int(self.snapshot.markets["ETH"].close_time.timestamp())
-        self.assertTrue(await self.bot.db.alert_allowed("ETH", window, "Down"))
+        self.assertTrue(await self.bot.db.scalp_allowed("ETH", window))
 
     async def test_trace_vetoes_invalidated_discord_posts_and_internal_retries(self):
         for response_status in (None, 429, 500):
@@ -141,16 +135,16 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
         # Exercise the real discord.py rate limiter, retry loop and aiohttp tracing.
         # The only HTTP destination is this test server. No login or credential is used.
         window = int(self.snapshot.markets["ETH"].close_time.timestamp())
-        self.bot.fade.snapshot.return_value = self.snapshot
-        invalid = replace(self.snapshot, arms={})
+        self.bot.scanner.snapshot.return_value = self.snapshot
+        invalid = replace(self.snapshot, markets={})
         requests = []
         entered = asyncio.Event()
         gate = asyncio.Event()
 
         async def handle(request):
             requests.append(request.path)
-            self.bot.fade.snapshot.return_value = invalid
-            return web.Response(body=b'{"retry_after":0.01}', content_type="application/json",
+            self.bot.scanner.snapshot.return_value = invalid
+            return web.Response(body=b'{"retry_after":0.01,"global":true}', content_type="application/json",
                                 status=response_status or 500, headers={"Via": "test"})
 
         app = web.Application()
@@ -168,49 +162,60 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
                     )
 
                 self.channel.send.side_effect = send
-                job = asyncio.create_task(self.bot.fade.send_if_qualified())
+                job = asyncio.create_task(self.bot.scalp.process())
                 async with asyncio.timeout(5):
                     await entered.wait()
                     if response_status is None:
-                        self.bot.fade.snapshot.return_value = invalid
+                        self.bot.scanner.snapshot.return_value = invalid
                     gate.set()
                     await job
+                    self.assertTrue(gate.is_set())
         self.assertEqual(len(requests), 0 if response_status is None else 1)
         # A failed preflight or an explicit 429 permits a fresh alert.
         # After a 500 the service might already have received the message.
-        self.assertEqual(await self.bot.db.alert_allowed("ETH", window, "Down"), response_status != 500)
+        self.assertEqual(await self.bot.db.scalp_allowed("ETH", window), response_status != 500)
 
-    async def test_failed_liquidity_and_fee_gates_after_database_wait_release_the_reservation(self):
-        for coin, book, reason in (
-            ("ETH", Book(D(55), D(43), D(20), D(3)), "depth"),
-            ("BTC", Book(D(53), D(46), D(20), D(20)), "EV"),
-            ("BTC", Book(D(52), D(47), D(20), D(20)), "convergence"),
-        ):
-            with self.subTest(reason=reason):
-                markets = dict(self.snapshot.markets)
-                markets[coin] = replace(markets[coin], book=book)
-                changed = replace(self.snapshot, markets=markets)
-                self.bot.fade.snapshot.side_effect = [self.snapshot, changed]
-                await self.bot.fade.send_if_qualified()
-                self.channel.send.assert_not_awaited()
-                self.bot.fade.snapshot.side_effect = [self.snapshot, changed]
-                embed = await self.bot.fade.scan_embed()
-                self.assertIn("NO TRADE", embed.title)
-                self.assertIn(reason, embed.description)
-                window = int(markets[coin].close_time.timestamp())
-                self.assertTrue(await self.bot.db.alert_allowed("ETH", window, "Down"))
-
-    async def test_near_atm_without_cheap_arm_shows_watch_state(self):
-        self.bot.fade.snapshot.return_value = replace(self.snapshot, arms={})
-        await self.bot.fade.send_if_qualified()
+    async def test_thin_book_after_reservation_releases_slot(self):
+        invalid = replace(self.snapshot, markets={})
+        self.bot.scanner.snapshot.side_effect = [self.snapshot, invalid]
+        await self.bot.scalp.process()
         self.channel.send.assert_not_awaited()
-        embed = await self.bot.fade.scan_embed()
-        self.assertIn("NO TRADE", embed.title)
-        self.assertIn("Watching for a cheap divergence", embed.fields[0].value)
+        self.assertTrue(await self.bot.db.scalp_allowed("ETH", int(self.snapshot.markets["ETH"].close_time.timestamp())))
+
+    async def test_automatic_discovery_never_uses_another_channel(self):
+        self.route.name = "15min-alter"
+        self.assertIsNone(destination(self.bot))
+        self.bot.config = replace(self.config, channel_id=None, guild_id=123)
+        guild = SimpleNamespace(text_channels=[self.route])
+        self.bot.get_guild = Mock(return_value=guild)
+        await self.bot.scalp.process()
+        self.channel.send.assert_not_awaited()
+        self.route.name = "15min-scalp"
+        guild.text_channels.append(self.route)
+        self.assertIsNone(destination(self.bot))
+        guild.text_channels.pop()
+        self.route.permissions_for.return_value.embed_links = False
+        self.assertIsNone(destination(self.bot))
+        self.route.permissions_for.return_value.embed_links = True
+        await self.bot.scalp.process()
+        self.bot.get_partial_messageable.assert_called_once_with(1)
+        self.channel.send.assert_awaited_once()
+
+    async def test_simultaneous_priority_uses_only_remaining_rolling_slots(self):
+        now = self.now.timestamp()
+        for coin in ("ETH", "XRP"):
+            aid = await self.bot.db.reserve_scalp(coin, int(now - 300), "Down", "EARLIER", 4, 49,
+                                                 "FLIP", now=now - 600)
+            await self.bot.db.mark_sent(aid, aid, now=now - 590)
+        self.bot.scanner.snapshot.return_value = live_snapshot(self.now, "BTC", "ETH", "SOL", "XRP")
+        self.channel.send.side_effect = [SimpleNamespace(id=111), SimpleNamespace(id=112)]
+        await self.bot.scalp.process()
+        self.assertEqual([call.kwargs["embed"].title.split()[1] for call in self.channel.send.await_args_list],
+                         ["SOL", "XRP"])
 
     async def test_setup_hook_restores_persistent_view_and_only_declares_expected_commands(self):
         with patch.object(self.bot.tree, "sync", new=AsyncMock()), patch.object(self.bot, "scan_forever", new=AsyncMock()), \
-             patch.object(self.bot.fade, "deliver_forever", new=AsyncMock()), patch.object(self.bot.fade, "refresh_clocks", new=AsyncMock()), \
+             patch.object(self.bot.scalp, "deliver_forever", new=AsyncMock()), \
              patch("bot.sample_live", new=AsyncMock()), patch("bot.track_settlements", new=AsyncMock()), \
              patch("bot.track_windows", new=AsyncMock()) as windows:
             await self.bot.setup_hook()
@@ -242,27 +247,24 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
         await command(call)
         call.followup.send.assert_awaited_once()
 
-    async def test_owner_can_switch_buy_profile_and_persist_it_across_restarts(self):
-        config_command = self.bot.tree.get_command("config").callback
-        for enabled in (True, False):
-            call = interaction()
-            await config_command(call, expanded_buys=enabled)
-            self.assertIs(self.bot.strategy.expanded_buys, enabled)
-            saved = self.config.strategy.with_saved_settings(await self.bot.db.get_config())
-            self.assertEqual(saved, replace(self.config.strategy, expanded_buys=enabled))
-            embed = call.followup.send.await_args.kwargs["embed"]
-            self.assertIn(f"`expanded_buys`  {str(enabled).lower()}", embed.description)
+    async def test_pause_survives_restart_and_previews_use_no_slot(self):
+        config = self.bot.tree.get_command("config").callback
+        await config(interaction(), alerts_enabled=False, max_risk_usd=4)
+        settings = Strategy().with_saved_settings(await self.bot.db.get_config())
+        self.assertEqual(settings, Strategy(D(4), False))
+        await self.bot.scalp.process()
+        call = interaction()
+        await self.bot.tree.get_command("scan").callback(call)
+        self.assertTrue(call.followup.send.await_args.kwargs["ephemeral"])
+        preview = call.followup.send.await_args.kwargs["embed"]
+        self.assertIn("paused", preview.description)
+        self.assertEqual([field.name for field in preview.fields], ["BTC", "ETH", "SOL", "XRP"])
+        self.channel.send.assert_not_awaited()
+        await config(interaction(), alerts_enabled=True)
+        await self.bot.scalp.process()
+        self.channel.send.assert_awaited_once()
 
-    async def test_gates_and_manual_trade_commands(self):
-        self.bot.strategy = replace(self.bot.strategy, alerts_enabled=False)
-        paused = await self.bot.fade.scan_embed()
-        self.assertIn("· TRADE", paused.title)
-        self.assertIn("alerts are paused", paused.description)
-        await self.bot.fade.send_if_qualified()
-        self.channel.send.assert_not_awaited()
-        self.bot.strategy = replace(self.bot.strategy, alerts_enabled=True, max_risk_usd=D(1))
-        await self.bot.fade.send_if_qualified()
-        self.channel.send.assert_not_awaited()
+    async def test_manual_trade_commands(self):
         new = self.bot.tree.get_command("log").callback
         await new(interaction(interaction_id=1), coin="ETH", side="Down", contracts=8, entry_cents=26)
         await new(interaction(interaction_id=2), trade_id=1, contracts=4, exit_cents=43)

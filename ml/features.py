@@ -12,7 +12,7 @@ from itertools import chain, groupby, pairwise
 from pathlib import Path
 
 from config import collection_config
-from market import COINS, MAX_BOOK_AGE_SECONDS, MAX_SPOT_AGE_SECONDS, SAMPLE_SECONDS, WINDOW_SECONDS
+from market import DATASET_COINS, MAX_BOOK_AGE_SECONDS, MAX_SPOT_AGE_SECONDS, SAMPLE_SECONDS, WINDOW_SECONDS
 
 HISTORY = "history_1m"
 LIVE = "live_5s"
@@ -96,8 +96,8 @@ def coin_features(rows, source):
 
 def paired_features(start, checkpoints, source):
     """Only same-window, same-source observations enter the model inputs."""
-    values = {coin: coin_features(checkpoints[coin], source) for coin in COINS}
-    btc, eth = (values[coin][1] for coin in COINS)
+    values = {coin: coin_features(checkpoints[coin], source) for coin in DATASET_COINS}
+    btc, eth = (values[coin][1] for coin in DATASET_COINS)
     corr = statistics.correlation(btc, eth) if len(set(btc)) > 1 and len(set(eth)) > 1 else 0.0
     asof = start + CHECKPOINTS[-1]
     phase = math.tau * (asof % 86400) / 86400
@@ -126,13 +126,13 @@ def examples(conn, source=HISTORY, *, require_labels=True, skipped=None):
                s.observed_at,s.spot_ts,s.book_ts,s.quality,s.spot_usd,s.yes_bid_cents,s.yes_ask_cents,
                s.market_volume,s.market_volume_1m,s.open_interest
         FROM snapshots s JOIN markets m USING(ticker)
-        WHERE s.source=? AND m.close_ts=m.open_ts+?
+        WHERE s.source=? AND m.close_ts=m.open_ts+? AND m.coin IN (?,?)
           AND s.observed_at BETWEEN m.open_ts AND m.open_ts+?
         ORDER BY m.open_ts,m.coin,s.observed_at
     """
-    cursor = conn.execute(query, (source, WINDOW_SECONDS, CHECKPOINTS[-1]))
+    cursor = conn.execute(query, (source, WINDOW_SECONDS, *DATASET_COINS, CHECKPOINTS[-1]))
     for start, group in groupby(cursor, key=lambda r: r["open_ts"]):
-        by_coin = {coin: [] for coin in COINS}
+        by_coin = {coin: [] for coin in DATASET_COINS}
         for r in group:
             by_coin[r["coin"]].append(r)
         try:
@@ -147,7 +147,7 @@ def examples(conn, source=HISTORY, *, require_labels=True, skipped=None):
             if skipped is not None:
                 skipped[str(exc)] += 1
             continue
-        for coin in COINS:
+        for coin in DATASET_COINS:
             yield dict(open_ts=start, asof_ts=start + CHECKPOINTS[-1], coin=coin,
                        ticker=chosen[coin][0]["ticker"], source=source, **features[coin], label_yes=labels[coin])
 

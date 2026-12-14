@@ -44,10 +44,23 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
     def test_standalone_config_and_bot_switch(self):
         with patch.dict(os.environ, {"DATABASE_PATH": ":memory:"}, clear=True):
             self.assertEqual(collection_config("absent.env")[1], ":memory:")
-            os.environ.update(DISCORD_BOT_TOKEN="unused", DISCORD_ALERT_CHANNEL_ID="1", DISCORD_USER_ID="2")
+            os.environ.update(DISCORD_BOT_TOKEN="unused", DISCORD_SCALP_CHANNEL_ID="1", DISCORD_USER_ID="2")
             self.assertTrue(load_config("absent.env").ml_collection_enabled)
             os.environ["ML_COLLECTION_ENABLED"] = "off"
             self.assertFalse(load_config("absent.env").ml_collection_enabled)
+
+    def test_four_asset_feed_preserves_original_ticker_dataset(self):
+        snap = snapshot()
+        markets = {coin: replace(snap.markets["BTC"], coin=coin, ticker=f"KX{coin}15M-X",
+                                 book_time=dt(START + 298)) for coin in ("BTC", "ETH", "SOL", "XRP")}
+        raw_spots = {coin: Spot(D(1), dt(START + 300)) for coin in markets}
+        expanded = replace(snap, markets=markets, spots=raw_spots, dataset_spots=snap.spots, polled_at=dt(START + 300))
+        contracts, samples = live_rows(expanded, START + 300)
+        self.assertEqual([m["coin"] for m in contracts], ["BTC", "ETH"])
+        btc, eth = samples
+        self.assertEqual((btc["spot_usd"], btc["spot_volume_24h"], btc["book_ts"]), (50002.03, 100, START + 298))
+        self.assertIsNone(eth["spot_usd"])
+        self.assertIn("missing_spot", eth["quality"])
 
     async def test_live_data_numeric_fields_and_bucket_deduplication(self):
         for offset in (300.02, 302, 305):

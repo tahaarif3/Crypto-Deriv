@@ -93,26 +93,10 @@ CREATE TABLE IF NOT EXISTS alerts (
     created_at INTEGER NOT NULL,
     message_id INTEGER UNIQUE,
     decision TEXT CHECK(decision IN ('logged', 'skipped')),
-    UNIQUE(coin, window_close, side)
-);
-CREATE TABLE IF NOT EXISTS lotto_alerts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ticker TEXT NOT NULL,
-    side TEXT NOT NULL CHECK(side IN ('Up', 'Down')),
-    created_at REAL NOT NULL,
+    mode TEXT CHECK(mode IN ('FLIP', 'SURGE')),
     state TEXT NOT NULL CHECK(state IN ('reserved', 'ambiguous', 'sent')),
-    message_id INTEGER UNIQUE,
-    CHECK((state='sent') = (message_id IS NOT NULL)),
-    UNIQUE(ticker, side)
-);
-CREATE TABLE IF NOT EXISTS signal_runs (
-    coin TEXT NOT NULL,
-    window_close INTEGER NOT NULL,
-    first_alert_id INTEGER NOT NULL UNIQUE REFERENCES alerts(id) ON DELETE CASCADE,
-    observed_side TEXT CHECK(observed_side IN ('Up', 'Down')),
-    started_at REAL,
-    interrupted INTEGER NOT NULL CHECK(interrupted IN (0, 1)),
-    PRIMARY KEY(coin, window_close)
+    sent_at REAL,
+    UNIQUE(coin, window_close, side)
 );
 CREATE TABLE IF NOT EXISTS trades (
     id INTEGER PRIMARY KEY,
@@ -157,18 +141,18 @@ CREATE VIEW IF NOT EXISTS positions AS
 """
 
 
+def _alert_coin(coin: str) -> str:
+    coin = coin.strip().upper()
+    if coin not in {"BTC", "ETH", "SOL", "XRP"}:
+        raise ValueError("Choose BTC, ETH, SOL, or XRP.")
+    return coin
+
+
 def _coin_side(coin: str, side: str) -> tuple[str, str]:
-    coin, side = coin.strip().upper(), side.strip().title()
-    if coin not in {"BTC", "ETH"} or side not in {"Up", "Down"}:
-        raise ValueError("Choose BTC or ETH and Up or Down.")
-    return coin, side
-
-
-def _lotto_key(ticker: str, side: str) -> tuple[str, str]:
-    ticker, side = ticker.strip().upper(), side.strip().title()
-    if not ticker or side not in {"Up", "Down"}:
-        raise ValueError("A lotto alert needs a ticker and an Up or Down direction.")
-    return ticker, side
+    side = side.strip().title()
+    if side not in {"Up", "Down"}:
+        raise ValueError("Choose Up or Down.")
+    return _alert_coin(coin), side
 
 
 def _window_coin(coin: str) -> str:
@@ -236,6 +220,7 @@ class Database:
         self.path = path
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        self._legacy_lotto = False
 
     async def open(self) -> None:
         async with self._lock:
@@ -249,22 +234,27 @@ class Database:
                 await conn.execute("PRAGMA foreign_keys=ON")
                 await conn.execute("PRAGMA journal_mode=WAL")
                 await conn.executescript(SCHEMA)
-                # Existing Discord overrides in the old cheap range now describe
-                # the arming observation. Move both in one atomic SQLite statement.
+                await conn.execute("BEGIN IMMEDIATE")
+                columns = {row["name"] for row in await conn.execute_fetchall("PRAGMA table_info(alerts)")}
+                if "mode" not in columns:
+                    await conn.execute("ALTER TABLE alerts ADD COLUMN mode TEXT CHECK(mode IN ('FLIP','SURGE'))")
+                    await conn.execute("ALTER TABLE alerts ADD COLUMN state TEXT NOT NULL DEFAULT 'ambiguous' "
+                                       "CHECK(state IN ('reserved','ambiguous','sent'))")
+                    await conn.execute("ALTER TABLE alerts ADD COLUMN sent_at REAL")
+                    await conn.execute("UPDATE alerts SET state='sent' WHERE message_id IS NOT NULL")
                 await conn.execute(
-                    "UPDATE OR REPLACE settings SET name=replace(name,'entry_','arm_') "
-                    "WHERE name IN ('entry_min_cents','entry_max_cents') "
-                    "AND CAST(value AS INTEGER) BETWEEN 18 AND 34"
+                    "CREATE UNIQUE INDEX IF NOT EXISTS scalp_asset_window ON alerts(coin,window_close) "
+                    "WHERE mode IS NOT NULL"
                 )
-                # Older journals have cooldown reservations but no observed signal
-                # history. A feed gap cannot establish when an opposite setup began.
                 await conn.execute(
-                    "INSERT OR IGNORE INTO signal_runs "
-                    "(coin,window_close,first_alert_id,observed_side,started_at,interrupted) "
-                    "SELECT a.coin,a.window_close,a.id,a.side,a.created_at,1 FROM alerts a "
-                    "WHERE a.window_close>? AND a.id=(SELECT MIN(b.id) FROM alerts b "
-                    "WHERE b.coin=a.coin AND b.window_close=a.window_close)", (time.time(),),
+                    "CREATE INDEX IF NOT EXISTS alerts_rolling_delivery ON alerts(COALESCE(sent_at,window_close))"
                 )
+                self._legacy_lotto = bool(await self._one(
+                    conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lotto_alerts'"
+                ))
+                if self._legacy_lotto:
+                    await conn.execute("CREATE INDEX IF NOT EXISTS lotto_created ON lotto_alerts(created_at)")
+                await conn.commit()
             except BaseException:
                 await conn.close()
                 raise
@@ -472,138 +462,76 @@ class Database:
                 [(name, str(value)) for name, value in values.items()],
             )
 
-    @staticmethod
-    async def _allowed(conn, coin, window_close, side, now):
-        if now >= window_close:
+    async def _scalp_allowed(self, conn, coin: str, window_close: int, now: float) -> bool:
+        if now >= window_close or await self._one(
+            conn, "SELECT 1 FROM alerts WHERE coin=? AND window_close=? LIMIT 1", (coin, window_close)
+        ):
             return False
-        rows = await conn.execute_fetchall(
-            "SELECT a.side,a.created_at,r.observed_side,r.started_at,r.interrupted "
-            "FROM alerts a LEFT JOIN signal_runs r ON r.first_alert_id=a.id "
-            "WHERE a.coin=? AND a.window_close=?",
-            (coin, window_close),
-        )
-        if not rows:
-            return True
-        first = rows[0]
-        return (len(rows) == 1 and first["side"] != side and first["observed_side"] == side
-                and first["interrupted"] == 0 and first["started_at"] is not None
-                and first["created_at"] + 240 < first["started_at"] <= now)
-
-    async def observe_signal(self, window_close: int | None, coin: str | None = None,
-                             side: str | None = None, *, now: float | None = None) -> None:
-        """Record transitions for coins with an alert. Unknown data never resets a run.
-
-        A synchronized no-match supplies the window and omits coin/side. A feed
-        outage or process startup supplies no window. After a gap, a changed
-        side has unknown onset until it clears and reappears on reliable data.
-        """
-        if (coin is None) != (side is None) or (coin is not None and window_close is None):
-            raise ValueError("A signal requires a window, coin, and side together.")
-        if coin is not None:
-            coin, side = _coin_side(coin, side)
-        when = time.time() if now is None else now
-        async with self._transaction(write=True) as conn:
-            if window_close is None:
-                await conn.execute(
-                    "UPDATE signal_runs SET interrupted=1 WHERE window_close>? AND interrupted=0",
-                    (when,),
-                )
-                return
-            await conn.executemany(
-                """UPDATE signal_runs SET
-                    started_at=CASE WHEN observed_side IS :side THEN started_at
-                                    WHEN interrupted THEN NULL ELSE :now END,
-                    observed_side=:side, interrupted=0
-                   WHERE coin=:coin AND window_close=:window
-                     AND (observed_side IS NOT :side OR interrupted=1)""",
-                [{"now": when, "window": window_close, "coin": name,
-                  "side": side if name == coin else None} for name in ("BTC", "ETH")],
+        # A pending POST can still succeed. Until confirmed, window close is the
+        # latest possible send for a live contract, including across a crash.
+        cutoff = now - 900
+        row = await self._one(conn, "SELECT count(*) FROM alerts WHERE COALESCE(sent_at,window_close)>?",
+                              (cutoff,))
+        used = row[0]
+        if used < 4 and self._legacy_lotto:
+            # These historical sends have no close or receipt time. They only
+            # ran near the end of their current UTC quarter-hour, for BTC/ETH.
+            legacy = await conn.execute_fetchall(
+                "SELECT ticker,created_at FROM lotto_alerts WHERE created_at>=?", (cutoff // 900 * 900,)
             )
+            for ticker, created_at in legacy:
+                close = (int(created_at) // 900 + 1) * 900
+                if close > cutoff:
+                    used += 1
+                    if close == window_close and ticker.upper().startswith(f"KX{coin}15M-"):
+                        return False
+        return used < 4
 
-    async def alert_allowed(self, coin, window_close, side, *, now=None) -> bool:
-        coin, side = _coin_side(coin, side)
+    async def scalp_allowed(self, coin: str, window_close: int, *, now: float | None = None) -> bool:
+        coin = _alert_coin(coin)
         async with self._transaction() as conn:
-            return await self._allowed(conn, coin, window_close, side,
-                                       time.time() if now is None else now)
+            return await self._scalp_allowed(conn, coin, window_close, time.time() if now is None else now)
 
-    async def reserve_alert(self, coin, window_close, side, ticker, contracts, entry_cents,
-                            *, now=None) -> int | None:
+    async def reserve_scalp(self, coin: str, window_close: int, side: str, ticker: str, contracts: int,
+                            entry_cents, mode: str, *, now: float | None = None) -> int | None:
         coin, side = _coin_side(coin, side)
-        price = fill_price(entry_cents)
-        size = full_contracts(contracts)
+        mode, ticker = mode.strip().upper(), ticker.strip().upper()
+        if mode not in {"FLIP", "SURGE"} or not ticker:
+            raise ValueError("A scalp alert needs a ticker and FLIP or SURGE mode.")
+        price, size = fill_price(entry_cents), full_contracts(contracts)
         async with self._transaction(write=True) as conn:
-            timestamp = time.time() if now is None else now
-            if not await self._allowed(conn, coin, window_close, side, timestamp):
+            when = time.time() if now is None else now
+            if not await self._scalp_allowed(conn, coin, window_close, when):
                 return None
             async with conn.execute(
-                "INSERT INTO alerts(coin,window_close,side,ticker,contracts,entry_ticks,created_at)"
-                " VALUES(?,?,?,?,?,?,?)",
-                (coin, window_close, side, ticker, size, int(100 * price), timestamp),
+                "INSERT INTO alerts(coin,window_close,side,ticker,contracts,entry_ticks,created_at,mode,state) "
+                "VALUES(?,?,?,?,?,?,?,?,'reserved')",
+                (coin, window_close, side, ticker, size, int(100 * price), when, mode),
             ) as cursor:
-                alert_id = cursor.lastrowid
-            await conn.execute(
-                "INSERT INTO signal_runs(coin,window_close,first_alert_id,observed_side,started_at,"
-                "interrupted) VALUES(?,?,?,?,?,0) ON CONFLICT(coin,window_close) DO NOTHING",
-                (coin, window_close, alert_id, side, timestamp),
-            )
-            return alert_id
+                return cursor.lastrowid
 
-    async def mark_sent(self, alert_id: int, message_id: int) -> None:
-        async with (
-            self._transaction(write=True) as conn,
-            conn.execute(
-                "UPDATE alerts SET message_id=? WHERE id=? AND (message_id IS NULL OR message_id=?)",
-                (message_id, alert_id, message_id),
-            ) as cursor,
-        ):
-            if cursor.rowcount != 1:
-                raise ValueError("Alert is missing or belongs to another message.")
+    async def mark_sent(self, alert_id: int, message_id: int, *, now: float | None = None) -> None:
+        async with self._transaction(write=True) as conn:
+            when = time.time() if now is None else now
+            async with conn.execute(
+                "UPDATE alerts SET sent_at=CASE WHEN message_id IS NULL THEN ? ELSE sent_at END, "
+                "state='sent',message_id=? WHERE id=? AND (message_id IS NULL OR message_id=?)",
+                (when, message_id, alert_id, message_id),
+            ) as cursor:
+                if cursor.rowcount != 1:
+                    raise ValueError("Alert is missing or belongs to another message.")
+
+    async def mark_ambiguous(self, alert_id: int) -> None:
+        """Keep an uncertain send charged and permit a subsequent confirmed receipt."""
+        async with self._transaction(write=True) as conn:
+            await conn.execute("UPDATE alerts SET state='ambiguous' WHERE id=? AND state='reserved'",
+                               (alert_id,))
 
     async def release_alert(self, alert_id: int) -> None:
-        """Release only a reservation whose delivery definitely failed."""
+        """Release a pending reservation only after a definitive delivery failure."""
         async with self._transaction(write=True) as conn:
-            await conn.execute("DELETE FROM alerts WHERE id=? AND message_id IS NULL "
-                               "AND decision IS NULL", (alert_id,))
-
-    async def lotto_alert_allowed(self, ticker: str, side: str) -> bool:
-        key = _lotto_key(ticker, side)
-        async with self._transaction() as conn:
-            row = await self._one(conn, "SELECT 1 FROM lotto_alerts WHERE ticker=? AND side=?", key)
-            return row is None
-
-    async def reserve_lotto_alert(self, ticker: str, side: str) -> int | None:
-        """Keep the lotto reservation across crashes and uncertain delivery outcomes."""
-        key = _lotto_key(ticker, side)
-        async with (
-            self._transaction(write=True) as conn,
-            conn.execute(
-                "INSERT INTO lotto_alerts(ticker,side,created_at,state) VALUES(?,?,?,'reserved') "
-                "ON CONFLICT(ticker,side) DO NOTHING", (*key, time.time()),
-            ) as cursor,
-        ):
-            return cursor.lastrowid if cursor.rowcount == 1 else None
-
-    async def mark_lotto_sent(self, alert_id: int, message_id: int) -> None:
-        async with (
-            self._transaction(write=True) as conn,
-            conn.execute(
-                "UPDATE lotto_alerts SET state='sent',message_id=? "
-                "WHERE id=? AND (message_id IS NULL OR message_id=?)",
-                (message_id, alert_id, message_id),
-            ) as cursor,
-        ):
-            if cursor.rowcount != 1:
-                raise ValueError("Lotto reservation is missing or already linked to a different message.")
-
-    async def mark_lotto_ambiguous(self, alert_id: int) -> None:
-        async with self._transaction(write=True) as conn:
-            await conn.execute("UPDATE lotto_alerts SET state='ambiguous' "
-                               "WHERE id=? AND state='reserved'", (alert_id,))
-
-    async def release_lotto_alert(self, alert_id: int) -> None:
-        """Call only after a definitive rejection or a cancellation before the POST."""
-        async with self._transaction(write=True) as conn:
-            await conn.execute("DELETE FROM lotto_alerts WHERE id=? AND state='reserved'", (alert_id,))
+            await conn.execute("DELETE FROM alerts WHERE id=? AND state='reserved' AND decision IS NULL",
+                               (alert_id,))
 
     async def get_alert(self, alert_id: int) -> dict | None:
         async with self._transaction() as conn:
@@ -749,7 +677,7 @@ class Database:
             open_count = await self._one(conn, "SELECT COUNT(*) FROM positions WHERE remaining>0")
             alerts = await self._one(
                 conn, "SELECT COUNT(*) AS sent, COUNT(CASE WHEN decision='skipped' THEN 1 END)"
-                " AS skipped FROM alerts WHERE message_id IS NOT NULL AND created_at>=?", (start,),
+                " AS skipped FROM alerts WHERE message_id IS NOT NULL AND COALESCE(sent_at,created_at)>=?", (start,),
             )
             paid = await self._one(
                 conn, "SELECT COALESCE(SUM(fee),0) FROM ("

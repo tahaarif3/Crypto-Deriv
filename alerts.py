@@ -1,6 +1,5 @@
 """Shared Discord alert rendering and guarded, idempotent message delivery."""
 
-import asyncio
 import math
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
@@ -39,11 +38,10 @@ class StaleAlert(Exception):
 class AlertPost:
     route_suffix: str
     qualifies: Callable[[], bool]
-    retry_ambiguous: bool
     unresolved_attempts: int = 0
 
 
-# Only the alert task's message POSTs use this guard. Slash replies, clock edits
+# Only the alert task's message POSTs use this guard. Slash replies
 # and other HTTP calls can run concurrently on the same Discord client.
 _active_post: ContextVar[AlertPost | None] = ContextVar("active_alert_post", default=None)
 
@@ -60,7 +58,7 @@ async def check_alert_headers(session, context, params):
     if pending:
         # aiohttp invokes this signal before writing the request headers, after
         # discord.py's rate-limit waits and separately for every network attempt.
-        if (pending.unresolved_attempts and not pending.retry_ambiguous) or not pending.qualifies():
+        if pending.unresolved_attempts or not pending.qualifies():
             raise StaleAlert
         pending.unresolved_attempts += 1
 
@@ -68,33 +66,33 @@ async def check_alert_headers(session, context, params):
 async def record_alert_response(session, context, params):
     pending = traced_post(params)
     if pending and 400 <= params.response.status < 500 and params.response.status != 408:
-        # This particular POST was rejected. Older timed-out or 5xx attempts
-        # are still ambiguous, even if a later retry receives a definite 4xx.
+        # Only an explicit rejection allows a new network attempt.
         pending.unresolved_attempts -= 1
 
 
 async def post_alert(client, channel_id: int, user_id: int, *, embed: discord.Embed,
                      nonce: str, seconds_left: float, qualifies: Callable[[], bool],
-                     release: Callable[[], Awaitable[None]], view=None,
-                     mark_ambiguous: Callable[[], Awaitable[None]] | None = None) -> discord.Message | None:
+                     release: Callable[[], Awaitable[None]],
+                     mark_ambiguous: Callable[[], Awaitable[None]], view=None) -> discord.Message | None:
     """Check eligibility again immediately before any actual HTTP message write."""
     if seconds_left <= 0:
         await release()
         return None
-    pending = AlertPost(f"/channels/{channel_id}/messages", qualifies, retry_ambiguous=mark_ambiguous is None)
+    pending = AlertPost(f"/channels/{channel_id}/messages", qualifies)
     token = _active_post.set(pending)
     try:
-        async with asyncio.timeout(seconds_left):
-            return await client.get_partial_messageable(channel_id).send(
-                f"<@{user_id}>", embed=embed, view=view, nonce=nonce,
-                allowed_mentions=discord.AllowedMentions(
-                    users=[discord.Object(user_id)], roles=False, everyone=False, replied_user=False,
-                ),
-            )
+        # Enforce freshness at the write, not by cancelling Discord's global
+        # rate-limit sleep or interrupting a successful response mid-receipt.
+        return await client.get_partial_messageable(channel_id).send(
+            f"<@{user_id}>", embed=embed, view=view, nonce=nonce,
+            allowed_mentions=discord.AllowedMentions(
+                users=[discord.Object(user_id)], roles=False, everyone=False, replied_user=False,
+            ),
+        )
     except BaseException as error:
         if not pending.unresolved_attempts:
             await release()
-        elif mark_ambiguous:
+        else:
             await mark_ambiguous()
         if isinstance(error, StaleAlert):
             return None

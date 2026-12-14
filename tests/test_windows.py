@@ -4,7 +4,7 @@ from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 from database import Database
-from market import COINS, WINDOW_SECONDS
+from market import DATASET_COINS, WINDOW_SECONDS
 from ml import windows
 
 END = 1797192900
@@ -75,13 +75,13 @@ class WindowsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(granularity == 900 and lo < hi <= END and hi - lo <= windows.PAGE_SECONDS
                             for _, granularity, lo, hi in api.requests))
         self.assertFalse(any(stamp >= END or stamp < left for _, stamp in db.rows))
-        self.assertEqual(db.inception, dict.fromkeys(COINS, left))
+        self.assertEqual(db.inception, dict.fromkeys(DATASET_COINS, left))
         api.missing.clear()
         api.requests.clear()
         self.assertEqual(await windows.backfill_windows(db, api, left, END), {"BTC": 1, "ETH": 0})
         self.assertEqual(api.requests, [("BTC", 900, left + STEP, left + 2 * STEP)])
         api.requests.clear()
-        self.assertEqual(await windows.backfill_windows(db, api, left, END), dict.fromkeys(COINS, 0))
+        self.assertEqual(await windows.backfill_windows(db, api, left, END), dict.fromkeys(DATASET_COINS, 0))
         self.assertEqual(api.requests, [])
 
     async def test_backfill_rejects_open_window_and_one_coin_failure_preserves_other(self):

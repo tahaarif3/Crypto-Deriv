@@ -9,7 +9,7 @@ import math
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote
@@ -20,10 +20,12 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 log = logging.getLogger(__name__)
-COINS = ("BTC", "ETH")
+COINS = ("BTC", "ETH", "SOL", "XRP")
+DATASET_COINS = ("BTC", "ETH")
 SERIES = {coin: f"KX{coin}15M" for coin in COINS}
 PRODUCTS = {f"{coin}-USD": coin for coin in COINS}
 POLL_SECONDS = 2.5
+KALSHI_REQUEST_INTERVAL = 0.12
 MAX_BOOK_AGE_SECONDS = 8
 MAX_SPOT_AGE_SECONDS = 15
 SAMPLE_SECONDS = 5
@@ -130,6 +132,7 @@ class Market:
     open_interest: Decimal | None = None
     last_price: Decimal | None = None
     strike_type: str | None = None
+    book_time: datetime | None = None
 
 
 def optional_number(value: object) -> Decimal | None:
@@ -141,9 +144,8 @@ def optional_number(value: object) -> Decimal | None:
 
 
 def _listed_quote(row: dict, key: str) -> Decimal | None:
-    if row.get(key + "_dollars") is not None:
-        return _number(row[key + "_dollars"]) * HUNDRED
-    return _number(row[key]) if row.get(key) is not None else None
+    dollars = optional_number(row.get(key + "_dollars"))
+    return dollars * HUNDRED if dollars is not None else optional_number(row.get(key))
 
 
 def active_market(rows: list, coin: str, now: datetime) -> Market | None:
@@ -156,13 +158,13 @@ def active_market(rows: list, coin: str, now: datetime) -> Market | None:
         if row.get("status") not in (None, "active", "open"):
             continue
         opened, closed = _timestamp(row["open_time"]), _timestamp(row["close_time"])
-        if opened <= now < closed:
+        if opened <= now < closed and closed - opened == timedelta(seconds=WINDOW_SECONDS):
             current.append((opened, closed, ticker, row))
     if not current:
         return None
     opened, closed, ticker, row = max(current, key=lambda item: item[0])
-    if row.get("strike_type") not in (None, "greater", "greater_or_equal"):
-        raise ValueError(f"{coin} strike direction does not map YES to Up")
+    if row.get("strike_type") != "greater_or_equal":
+        raise ValueError(f"{coin} contract does not specify YES at or above strike")
     strike = _number(row.get("floor_strike"))
     volume = _number(row.get("volume_fp", row.get("volume")))
     if strike <= 0 or volume < 0:
@@ -193,6 +195,9 @@ class Snapshot:
     errors: Mapping[str, str]
     polled_at: datetime | None
     samples: Mapping[str, tuple[Spot, ...]] = field(default_factory=dict)
+    range_60s: Mapping[str, Decimal] = field(default_factory=dict)
+    velocity_30s: Mapping[str, Decimal] = field(default_factory=dict)
+    dataset_spots: Mapping[str, Spot] | None = None
 
 
 def distance_pct(market: Market, spot: Spot) -> Decimal:
@@ -238,42 +243,85 @@ def _retry_after(value: str | None) -> float:
 
 
 class MarketScanner:
-    """A single writer publishes matched REST rounds; Discord consumes the latest round."""
+    """Collect each asset independently and publish a fresh view every polling round."""
 
-    def __init__(self, base_url: str, *, on_tick=None, on_reset=None):
+    def __init__(self, base_url: str, *, coins: tuple[str, ...] = COINS):
         self.base_url = base_url.rstrip("/")
-        self.on_tick = on_tick
-        self.on_reset = on_reset
+        self.coins = coins
         self._markets: dict[str, Market] = {}
         self._spots: dict[str, Spot] = {}
-        # Keep four completed 5s bars plus the in-progress bar.
-        self._samples: dict[str, deque[Spot]] = {coin: deque(maxlen=5) for coin in COINS}
+        self._dataset_spots: dict[str, Spot] = {}
+        self._samples: dict[str, deque[Spot]] = {coin: deque(maxlen=14) for coin in coins}
+        self._trades: dict[str, deque[Spot]] = {coin: deque() for coin in coins}
+        self._trade_ids: dict[str, int] = {}
+        self._reported_ids: dict[str, int] = {}
         self._errors: dict[str, str] = {}
+        self._spot_errors: dict[str, str] = {}
         self._polled_at: datetime | None = None
-        self._retry = {coin: _Retry() for coin in COINS}
-        self._updated = asyncio.Event()
+        self._retry = {coin: _Retry() for coin in coins}
+        self._next_request = 0.0
+        self._rate_lock = asyncio.Lock()
 
-    def snapshot(self) -> Snapshot:
+    def snapshot(self, now: datetime | None = None) -> Snapshot:
+        now = now or _now()
+        ranges, velocities = {}, {}
+        for coin, spot in self._spots.items():
+            if (not fresh(spot.time, now, MAX_SPOT_AGE_SECONDS)
+                    or self._reported_ids.get(coin, 0) > self._trade_ids.get(coin, 0)):
+                continue
+            trades = self._trades[coin]
+            minute = spot.time - timedelta(seconds=60)
+            baseline = spot.time - timedelta(seconds=30)
+            previous = next((trade for trade in reversed(trades) if trade.time <= baseline), None)
+            if previous is not None:
+                velocities[coin] = spot.price - previous.price
+            if trades[0].time <= minute:
+                prices = [trade.price for trade in trades if trade.time >= minute]
+                ranges[coin] = max(prices) - min(prices)
+        markets = {
+            coin: market for coin, market in self._markets.items()
+            if market.open_time <= now < market.close_time
+            and market.book_time is not None and fresh(market.book_time, now, MAX_BOOK_AGE_SECONDS)
+        }
         samples = {coin: tuple(ticks) for coin, ticks in self._samples.items()}
-        return Snapshot(dict(self._markets), dict(self._spots), dict(self._errors), self._polled_at, samples)
+        errors = self._errors.copy()
+        for coin, issue in self._spot_errors.items():
+            errors[coin] = f"{errors[coin]} {issue}" if coin in errors else issue
+        return Snapshot(markets, dict(self._spots), errors, self._polled_at, samples,
+                        ranges, velocities, dict(self._dataset_spots))
 
-    def _reset(self):
-        if self.on_reset:
-            self.on_reset()
+    def _reset_spot(self, coin: str):
+        self._spots.pop(coin, None)
+        self._trade_ids.pop(coin, None)
+        self._samples[coin].clear()
+        self._trades[coin].clear()
 
-    def _record_tick(self, coin: str, tick: Spot, now: datetime) -> bool:
+    def _record_tick(self, coin: str, tick: Spot, now: datetime, trade_id: int | None = None) -> bool:
         previous = self._spots.get(coin)
-        if tick.price <= 0 or not fresh(tick.time, now, MAX_SPOT_AGE_SECONDS):
+        if not tick.price.is_finite() or tick.price <= 0 or not fresh(tick.time, now, MAX_SPOT_AGE_SECONDS):
             return False
+        last_id = self._trade_ids.get(coin)
         if previous and tick.time < previous.time:
             return False
-        if previous and (tick.time - previous.time).total_seconds() > MAX_SPOT_AGE_SECONDS:
-            self._reset()
-            self._samples[coin].clear()
-        market = self._markets.get(coin)
-        if self.on_tick and market:
-            self.on_tick(market, previous, tick)
+        if last_id is not None and trade_id is not None and trade_id <= last_id:
+            return False
+        # Contiguous exchange trade IDs prove coverage even when a quiet coin
+        # goes several seconds without trading. A gap starts a new lookback.
+        if last_id is not None and trade_id is not None:
+            interrupted = trade_id != last_id + 1
+        else:
+            interrupted = previous and (tick.time - previous.time).total_seconds() > MAX_SPOT_AGE_SECONDS
+        if interrupted:
+            self._reset_spot(coin)
+        if trade_id is not None:
+            self._trade_ids[coin] = trade_id
         self._spots[coin] = tick
+        trades = self._trades[coin]
+        trades.append(tick)
+        cutoff = tick.time - timedelta(seconds=60)
+        # Retain one predecessor to distinguish a complete lookback from warm-up.
+        while len(trades) > 1 and trades[1].time < cutoff:
+            trades.popleft()
         samples = self._samples[coin]
         if samples and bucket(samples[-1].time) == bucket(tick.time):
             samples[-1] = tick
@@ -282,7 +330,15 @@ class MarketScanner:
         return True
 
     async def _get(self, session: aiohttp.ClientSession, path: str, **params: str) -> dict:
+        loop = asyncio.get_running_loop()
+        async with self._rate_lock:
+            while (wait := self._next_request - loop.time()) > 0:
+                await asyncio.sleep(wait)
+            self._next_request = loop.time() + KALSHI_REQUEST_INTERVAL
         async with session.get(self.base_url + path, params=params) as response:
+            if response.status == 429:
+                pause = _retry_after(response.headers.get("Retry-After")) or POLL_SECONDS
+                self._next_request = max(self._next_request, loop.time() + pause)
             response.raise_for_status()
             data = await response.json(loads=lambda body: json.loads(body, parse_float=Decimal))
             if not isinstance(data, dict):
@@ -290,17 +346,22 @@ class MarketScanner:
             return data
 
     async def _discover(self, session: aiohttp.ClientSession, coin: str) -> Market | None:
-        params = {"series_ticker": SERIES[coin], "status": "open", "limit": "100"}
+        quarter = int(_now().timestamp()) // WINDOW_SECONDS * WINDOW_SECONDS
+        params = {"series_ticker": SERIES[coin], "status": "open", "limit": "100", "min_close_ts": str(quarter + 1)}
         seen = set()
         while True:
             data = await self._get(session, "/markets", **params)
             market = active_market(data["markets"], coin, _now())
             if market:
                 path = f"/markets/{quote(market.ticker, safe='')}/orderbook"
+                requested = _now()
                 payload = await self._get(session, path, depth="1")
-                if market.close_time <= _now():
+                now = _now()
+                if market.close_time <= now:
                     return None
-                return replace(market, book=parse_orderbook(payload))
+                if not fresh(requested, now, MAX_BOOK_AGE_SECONDS):
+                    raise TimeoutError("Kalshi order book exceeded its freshness deadline")
+                return replace(market, book=parse_orderbook(payload), book_time=requested)
             cursor = data.get("cursor")
             if not cursor:
                 return None
@@ -338,91 +399,110 @@ class MarketScanner:
             self._errors.pop(coin, None)
         return market
 
-    async def _poll(self, session: aiohttp.ClientSession, on_poll: Callable[[Snapshot, datetime], None] | None = None) -> None:
-        previous_window = None
+    async def _poll(self, session: aiohttp.ClientSession, on_snapshot: Callable[[Snapshot], Awaitable[None]] | None) -> None:
         loop = asyncio.get_running_loop()
-        while True:
-            start, timestamp = loop.time(), _now()
-            window = int(timestamp.timestamp()) // WINDOW_SECONDS
-            rollover = window != previous_window
-            markets = await asyncio.gather(*(self._poll_coin(session, coin, rollover) for coin in COINS))
-            if self._polled_at and not fresh(self._polled_at, timestamp, MAX_BOOK_AGE_SECONDS):
-                self._reset()
-            self._markets = {market.coin: market for market in markets if market is not None}
-            self._polled_at = timestamp
-            self._updated.set()
-            if on_poll is not None:
-                try:
-                    on_poll(self.snapshot(), _now())
-                except Exception:
-                    log.exception("Poll notification failed")
-            previous_window = window
-            next_quarter = (window + 1) * WINDOW_SECONDS - _now().timestamp()
-            await asyncio.sleep(max(0, min(start + POLL_SECONDS - loop.time(), next_quarter)))
+        pending = {}
+        previous_window = None
+        async with asyncio.TaskGroup() as group:
+            while True:
+                start, timestamp = loop.time(), _now()
+                window = int(timestamp.timestamp()) // WINDOW_SECONDS
+                duration = min(POLL_SECONDS, (window + 1) * WINDOW_SECONDS - timestamp.timestamp())
+                for coin in self.coins:
+                    if coin not in pending:
+                        pending[coin] = group.create_task(self._poll_coin(session, coin, window != previous_window))
+                done, _ = await asyncio.wait(pending.values(), timeout=duration)
+                for coin, task in tuple(pending.items()):
+                    if task in done:
+                        market = task.result()
+                        del pending[coin]
+                        if market:
+                            self._markets[coin] = market
+                        else:
+                            self._markets.pop(coin, None)
+                self._polled_at = _now()
+                if on_snapshot:
+                    try:
+                        await on_snapshot(self.snapshot(self._polled_at))
+                    except Exception:
+                        log.exception("Snapshot consumer failed")
+                previous_window = window
+                await asyncio.sleep(max(0, start + duration - loop.time()))
 
-    async def _coinbase(self) -> None:
+    def _coinbase_message(self, message: dict, now: datetime) -> None:
+        kind = message.get("type")
+        if kind == "error":
+            raise ValueError(message.get("message", "Coinbase subscription rejected"))
+        coin = PRODUCTS.get(message.get("product_id"))
+        if coin not in self.coins or kind not in ("match", "last_match", "ticker", "heartbeat"):
+            return
+        # The ticker channel batches cascading trades. Retain its original dataset
+        # fields, but use individual matches for strategy prices, extrema and velocity.
+        try:
+            if kind == "heartbeat":
+                self._reported_ids[coin] = max(self._reported_ids.get(coin, 0), int(message["last_trade_id"]))
+                return
+            price, stamp = _number(message["price"]), _timestamp(message["time"])
+            if price <= 0:
+                raise ValueError("Coinbase trade has an invalid price")
+            if kind == "ticker":
+                if coin in DATASET_COINS and fresh(stamp, now, MAX_SPOT_AGE_SECONDS):
+                    previous = self._dataset_spots.get(coin)
+                    if previous is None or stamp >= previous.time:
+                        self._dataset_spots[coin] = Spot(
+                            price, stamp, optional_number(message.get("last_size")), message.get("side"),
+                            optional_number(message.get("volume_24h")), optional_number(message.get("best_bid")),
+                            optional_number(message.get("best_ask")),
+                        )
+                return
+            self._record_tick(coin, Spot(price, stamp), now, int(message["trade_id"]))
+        except (ValueError, TypeError, KeyError, OverflowError):
+            if kind != "ticker":
+                self._reset_spot(coin)
+            else:
+                self._dataset_spots.pop(coin, None)
+
+    async def _coinbase(self, coin: str) -> None:
         delay = 1
         loop = asyncio.get_running_loop()
         while True:
             try:
                 async with connect(COINBASE_URL, open_timeout=10, close_timeout=3,
                                    ping_interval=15, ping_timeout=15) as socket:
-                    await socket.send(json.dumps({"type": "subscribe", "product_ids": list(PRODUCTS),
-                                                  "channels": ["ticker"]}))
+                    channels = ["matches", "heartbeat"]
+                    if coin in DATASET_COINS:
+                        channels.append("ticker")
+                    product = f"{coin}-USD"
+                    await socket.send(json.dumps({"type": "subscribe", "product_ids": [product], "channels": channels}))
                     connected = loop.time()
-                    last_tick = dict.fromkeys(COINS, connected)
                     while True:
-                        async with asyncio.timeout(30):
+                        async with asyncio.timeout(15):
                             payload = await socket.recv()
                         message = json.loads(payload)
-                        if loop.time() - min(last_tick.values()) > 60:
-                            raise TimeoutError("Missing Coinbase product ticks for 60 seconds")
-                        if message.get("type") == "error":
-                            raise ValueError(message.get("message", "Coinbase subscription rejected"))
-                        coin = PRODUCTS.get(message.get("product_id"))
-                        if message.get("type") != "ticker" or not coin:
+                        if message.get("product_id") not in (None, product):
                             continue
-                        tick = Spot(
-                            _number(message["price"]), _timestamp(message["time"]),
-                            optional_number(message.get("last_size")), message.get("side"),
-                            optional_number(message.get("volume_24h")), optional_number(message.get("best_bid")),
-                            optional_number(message.get("best_ask")),
-                        )
-                        if not self._record_tick(coin, tick, _now()):
-                            continue
-                        last_tick[coin] = loop.time()
-                        self._errors.pop("Coinbase", None)
+                        self._coinbase_message(message, _now())
+                        if coin in self._spots:
+                            self._spot_errors.pop(coin, None)
                         if loop.time() - connected >= 30:
                             delay = 1
             except (WebSocketException, OSError, TimeoutError, ValueError, TypeError, KeyError, AttributeError) as exc:
-                self._spots.clear()
-                self._reset()
-                for samples in self._samples.values():
-                    samples.clear()
+                self._reset_spot(coin)
+                self._reported_ids.pop(coin, None)
+                self._dataset_spots.pop(coin, None)
                 detail = str(exc) or type(exc).__name__
-                self._errors["Coinbase"] = f"Coinbase disconnected ({detail}). Retrying in {delay}s."
-                log.warning("%s", self._errors["Coinbase"])
+                self._spot_errors[coin] = f"{coin} Coinbase disconnected ({detail}). Retrying in {delay}s."
+                log.warning("%s", self._spot_errors[coin])
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60)
 
-    async def _dispatch(self, on_snapshot: Callable[[Snapshot], Awaitable[None]]) -> None:
-        while True:
-            await self._updated.wait()
-            self._updated.clear()
-            try:
-                await on_snapshot(self.snapshot())
-            except Exception:
-                log.exception("Snapshot consumer failed")
-
-    async def run(self, on_snapshot: Callable[[Snapshot], Awaitable[None]] | None = None, *,
-                  on_poll: Callable[[Snapshot, datetime], None] | None = None) -> None:
-        """Publish each round, then call a synchronous wakeup hook. Cancel to close feeds."""
+    async def run(self, on_snapshot: Callable[[Snapshot], Awaitable[None]] | None = None) -> None:
+        """Dispatch a snapshot once per poll. Cancelling closes both public feeds."""
         timeout = aiohttp.ClientTimeout(total=6)
         async with (
             aiohttp.ClientSession(timeout=timeout, headers={"Cache-Control": "no-cache"}) as session,
             asyncio.TaskGroup() as group,
         ):
-            group.create_task(self._coinbase(), name="coinbase-tickers")
-            group.create_task(self._poll(session, on_poll), name="kalshi-markets")
-            if on_snapshot is not None:
-                group.create_task(self._dispatch(on_snapshot), name="scanner-dispatch")
+            for coin in self.coins:
+                group.create_task(self._coinbase(coin), name=f"coinbase-{coin}")
+            group.create_task(self._poll(session, on_snapshot), name="kalshi-markets")

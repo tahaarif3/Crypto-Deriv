@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import aiohttp
 
 from database import Database
-from market import COINS, WINDOW_SECONDS
+from market import DATASET_COINS, WINDOW_SECONDS
 from ml.collect import DAY, PublicData, contract, reconcile_markets
 
 
@@ -30,7 +30,7 @@ class MarketCatchupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_restart_repairs_missing_and_unsettled_without_inventing_snapshots(self):
         recent, missing = NOW - DAY, NOW - 2 * WINDOW_SECONDS
-        known = [contract(listing(coin, start), coin) for coin in COINS
+        known = [contract(listing(coin, start), coin) for coin in DATASET_COINS
                  for start in range(recent, NOW, WINDOW_SECONDS)
                  if (coin, start) != ("BTC", missing)]
         for record in known:
@@ -76,7 +76,7 @@ class MarketCatchupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_older_repair_rotates_after_unlisted_windows_and_skips_archive(self):
         cutoff, first, next_gap = NOW - 10 * DAY, NOW - 5 * DAY, NOW - 3 * DAY
-        for coin in COINS:
+        for coin in DATASET_COINS:
             await self.db.save_spot_windows(coin, [
                 dict(window_start=ts, spot_open=90, spot_high=100, spot_low=85, spot_close=96)
                 for ts in (cutoff - DAY, first, next_gap)

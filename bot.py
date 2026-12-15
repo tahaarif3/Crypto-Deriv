@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import time
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -21,7 +22,7 @@ from market import COINS, DATASET_COINS, ET, MarketScanner
 from ml.collect import sample_live, track_settlements
 from ml.export_windows import WINDOWS_PER_DAY, export_windows, recent_coverage
 from ml.windows import track_windows
-from performance import report
+from performance import recaps, report
 from performance.spot import SpotRecorder
 from performance.tracker import Tracker
 
@@ -169,6 +170,7 @@ class ScannerBot(discord.Client):
     async def setup_hook(self):
         await self.db.open()
         await self.performance.setup()
+        await recaps.setup(self.db, time.time())
         self.strategy = self.config.strategy.with_saved_settings(await self.db.get_config())
         self.add_view(AlertActions(self))
         await self.tree.sync()
@@ -181,6 +183,7 @@ class ScannerBot(discord.Client):
         self.workers.append(asyncio.create_task(self.scalp.deliver_forever(), name="scalp-delivery"))
         self.workers.append(asyncio.create_task(self.scanner.recorder.run(), name="paper-spot"))
         self.workers.append(asyncio.create_task(self.performance.run(), name="performance"))
+        self.workers.append(asyncio.create_task(recaps.run(self), name="performance-recaps"))
 
     async def close(self):
         for task in self.workers:
@@ -243,6 +246,7 @@ def register_commands(bot: ScannerBot) -> None:
         embed = discord.Embed(title="Scalp scanner status", description=bot.scalp.status(), timestamp=now)
         polled = discord.utils.format_dt(snap.polled_at, "R") if snap.polled_at else "waiting"
         embed.add_field(name="Last Kalshi poll", value=polled, inline=False)
+        embed.add_field(name="Performance recaps", value=recaps.status(bot), inline=False)
         for coin in COINS:
             spot = snap.spots.get(coin)
             age = f"{(now - spot.time).total_seconds():.1f}s ago" if spot else "waiting"

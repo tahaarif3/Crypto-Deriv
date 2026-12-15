@@ -69,6 +69,7 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
         self.bot.is_ready = Mock(return_value=True)
         self.route = Mock(spec=discord.TextChannel)
         self.route.id, self.route.name = 1, "15min-scalp"
+        self.route.guild.text_channels = [self.route]
         self.route.is_news.return_value = False
         self.route.permissions_for.return_value = discord.Permissions.all()
         self.bot.get_channel = Mock(return_value=self.route)
@@ -260,10 +261,12 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_setup_hook_restores_persistent_view_and_only_declares_expected_commands(self):
         with patch.object(self.bot.tree, "sync", new=AsyncMock()), patch.object(self.bot, "scan_forever", new=AsyncMock()), \
              patch.object(self.bot.scalp, "deliver_forever", new=AsyncMock()), \
+             patch("bot.recaps.run", new=AsyncMock()) as recaps, \
              patch("bot.sample_live", new=AsyncMock()), patch("bot.track_settlements", new=AsyncMock()), \
              patch("bot.track_windows", new=AsyncMock()) as windows:
             await self.bot.setup_hook()
         windows.assert_called_once_with(self.bot.db)
+        recaps.assert_called_once_with(self.bot)
         self.assertEqual(len(self.bot.persistent_views), 1)
         commands = {cmd.name: cmd.to_dict(self.bot.tree) for cmd in self.bot.tree.get_commands()}
         self.assertEqual(set(commands), {"scan", "status", "pnl", "config", "summary", "history", "log", "dataset",
@@ -311,6 +314,7 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
         payload = call.followup.send.await_args.kwargs
         self.assertTrue(payload["ephemeral"])
         saved = payload["embed"].fields[-1].value
+        self.assertIn("15min-performance", payload["embed"].fields[1].value)
         self.assertIn("SOL · 1/96 windows · 0 results · last snapshot none", saved)
         self.assertRegex(saved, r"XRP · 0/96 windows · 0 results · last snapshot \d+s ago")
         self.channel.send.assert_not_awaited()

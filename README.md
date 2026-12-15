@@ -78,6 +78,16 @@ On Windows, run `.\.venv\Scripts\python.exe bot.py`. After command sync, open `/
 
 ## Automatic paper performance
 
+### Discord recaps
+
+Create a standard text channel named **#15min-performance** in the same server as **#15min-scalp**. Allow the bot to view the channel, send messages and embed links. Read Message History lets it recover a receipt after an interrupted send. It discovers the channel automatically. Check `/status` to verify the destination. Missing or duplicate channels pause recaps without affecting alerts.
+
+At 30 seconds past each quarter hour, the bot posts one silent recap if the completed contract window had a confirmed Discord alert. The recap shows each simulated maker entry, outcome, estimated net after fees, and running Eastern-day results through that window. It uses the baseline with zero added entry delay. No members are tagged. Pending results update in place. Paper-only FLIPs, manual journal records and private scans never trigger a recap.
+
+The bot remembers message IDs across restarts. If the channel is temporarily unavailable it can catch up on the latest completed window until the next recap is due. The first run starts with the current window. No archive of old alerts is posted.
+
+### Private reports
+
 Use `/performance` for today's confirmed alerts, `period:yesterday` for the prior Eastern calendar day or `period:week` for today plus the preceding six dates. Select a `delay` of 0, 2, 5 or 10 seconds. Set `export:true` for a private CSV of all scenarios, including timestamps and dollar estimates. Every delay replays the same signal independently. Never sum scenarios as separate orders. The existing `/pnl` command remains the manual journal.
 
 | Discord command | What it shows |

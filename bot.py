@@ -214,7 +214,7 @@ class ScannerBot(discord.Client):
 
 
 def register_commands(bot: ScannerBot) -> None:
-    @bot.tree.command(description="Preview FLIP and SURGE eligibility on BTC, ETH, SOL and XRP without sending an alert.")
+    @bot.tree.command(description="Preview SURGE alerts and paper FLIPs across BTC, ETH, SOL and XRP.")
     async def scan(interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await interaction.followup.send(embed=await bot.scalp.scan_embed(), ephemeral=True)
@@ -366,12 +366,13 @@ def register_commands(bot: ScannerBot) -> None:
                 bot.scalp.updated.set()
         embed = discord.Embed(title="Scalp configuration saved" if changes else "Scalp configuration",
                               description=f"{bot.scalp.status()}\nFlat risk cap {money(bot.strategy.max_risk_usd)}.")
-        embed.add_field(name="FLIP", value="02:00–12:30 left · ask 45–58¢ · cross and two 5s advances.", inline=False)
-        embed.add_field(name="SURGE", value="03:30–11:30 left · ask 60–75¢ · ≥0.05% past strike · "
+        embed.add_field(name="FLIP · paper only", value="02:00–12:30 left · ask 45–58¢ · cross and two 5s advances. "
+                        "One sample per coin per window, even when alerts are paused.", inline=False)
+        embed.add_field(name="SURGE · Discord", value="03:30–11:30 left · ask 60–75¢ · ≥0.05% past strike · "
                         "three 5s advances and confirming 30s move.", inline=False)
         embed.add_field(name="Liquidity and limits", value="≥$250 at both best prices · spread ≤2¢ BTC/ETH "
                         "or ≤3¢ SOL/XRP · 60s range must cover modeled +14¢ move.\n"
-                        "One per coin per contract window · four total per rolling 15 minutes.", inline=False)
+                        "One SURGE per coin per contract window · four alerts per rolling 15 minutes.", inline=False)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
 

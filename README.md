@@ -1,6 +1,6 @@
 # Dual-mode Kalshi crypto scalp scanner
 
-One Discord scanner watches `KXBTC15M`, `KXETH15M`, `KXSOL15M` and `KXXRP15M` and posts qualified FLIP and SURGE setups to **#15min-scalp**. It uses public data and cannot place orders, manage stops or observe account balances. Prices and the window clock are a snapshot at alert time. A posted alert stays in the channel even when the setup changes.
+One Discord scanner watches `KXBTC15M`, `KXETH15M`, `KXSOL15M` and `KXXRP15M`. **SURGE** alerts go to **#15min-scalp**. **FLIP** runs silently for paper testing. The scanner uses public data and cannot place orders, manage stops or observe account balances. Prices and the window clock are a snapshot at alert time. A posted alert stays in the channel even when the setup changes.
 
 Anyone with channel access can read the alerts. The configured Discord owner controls slash commands and journal buttons. Test the logic offline with [the test suite](#verify-the-installation).
 
@@ -19,7 +19,8 @@ Confirmations use completed UTC five-second intervals with actual trades. The 30
 
 - The [best bid and implied ask](https://docs.kalshi.com/api-reference/market/get-market-orderbook) each need at least $250 of depth, calculated as price in dollars times available contracts on that side. The maximum spread is 2¢ for BTC/ETH and 3¢ for SOL/XRP.
 - The 60-second high minus low includes individual trades. It must cover the estimated spot shift for a 14¢ gain from the maker price. This is a sensitivity model. For maker price `p` in dollars, the shift is `RMS(5s dollar changes) × sqrt(seconds left / 5) × (Φ⁻¹(p + 0.14) − Φ⁻¹(p))`, using the standard normal quantile. Quiet intervals can carry forward a price for the volatility estimate only. This assumes fixed volatility and cannot establish a positive expected return.
-- SQLite reserves at most one alert per coin and contract close, regardless of mode or direction, and four across all coins in a rolling 900 seconds. A fresh check before the Discord request rejects changed prices, expired confirmations and failed gates. A definite rejection frees the slot. A network failure with an uncertain outcome retains it conservatively, including across restarts.
+- SQLite reserves at most one Discord alert per coin and contract close, regardless of direction, and four across all coins in a rolling 900 seconds. A fresh check before the Discord request rejects changed prices, expired confirmations and failed gates. A definite rejection frees the slot. A network failure with an uncertain outcome retains it conservatively, including across restarts.
+- The first qualifying FLIP per coin and window is recorded independently, even if alerts are paused. It cannot use a Discord alert slot, send a ping or create a journal trade. A later SURGE in that same window is still eligible. Opening `/scan` only previews the current snapshot.
 
 ### Hypothetical execution
 
@@ -79,13 +80,33 @@ On Windows, run `.\.venv\Scripts\python.exe bot.py`. After command sync, open `/
 
 Use `/performance` for today's confirmed alerts, `period:yesterday` for the prior Eastern calendar day or `period:week` for today plus the preceding six dates. Select a `delay` of 0, 2, 5 or 10 seconds. Set `export:true` for a private CSV of all scenarios, including timestamps and dollar estimates. Every delay replays the same signal independently. Never sum scenarios as separate orders. The existing `/pnl` command remains the manual journal.
 
+| Discord command | What it shows |
+| --- | --- |
+| `/performance period:yesterday delay:5` | Confirmed Discord signals from yesterday with a five-second delay before placing the simulated maker order |
+| `/performance period:week scope:paper` | Only the silent FLIP signals from the past seven Eastern dates |
+| `/performance period:week export:true scope:alerts` | All delays and available exit rules for the week's confirmed messages, including older FLIPs that actually posted |
+
 The first target, price stop or strike recross is recorded even when a corresponding entry was missed. The profitability denominator is **closed hypothetical fills**. A win has positive net P&L after estimated fees. Unfilled, pending and unknown outcomes are shown separately. A correct settlement prediction is a different metric.
 
-The tracker uses the maker price and contract count at Discord delivery. It looks for a trade through the limit, sufficient accumulated sell volume at it, or an ask with sufficient size at or below it after the delay. Entry expires at the first exit trigger or the mode's remaining-time cutoff. Neither prints nor displayed liquidity prove queue priority or an actual fill. A gap through a resting limit can trigger a stop on the same print.
+The tracker uses the maker price and contract count at Discord delivery or at first detection for a paper FLIP. It looks for a trade through the limit, sufficient accumulated sell volume at it, or an ask with sufficient size at or below it after the delay. Entry expires at the first exit trigger or the mode's remaining-time cutoff. Neither prints nor displayed liquidity prove queue priority or an actual fill. A gap through a resting limit can trigger a stop on the same print.
 
 The baseline uses the published target (+15¢ capped at 88¢), −10¢ stop and immediate strike recross. It models full exits. Targets require a trade through, sufficient buyer volume or a bid covering the order. Stops and recrosses use the next observed executable bids or sell prints including slippage. A missing exit price stays unknown. Open positions at expiry use the official result once available. Entry and sale use the same conservative Kalshi fee allowance as the alert, with no sale fee on settlement.
 
 The background worker reads [public Kalshi trades](https://docs.kalshi.com/api-reference/market/get-trades) with a publication delay and retries incomplete pages. SQLite stores the replay cursor, unfinished trade history and outcomes across restarts. A compact 14-day Coinbase log retains intra-bar strike transitions and real five-second closes. Older alerts can use archived observations or available five-second snapshots. Coverage labels flag estimates and spot gaps. A delay comparison on sampled data cannot reliably distinguish moves between samples. No trading account is connected.
+
+### Phase 2 exit comparisons
+
+New signals get seven paper scenarios at each of the four delays. Each comparison uses the same signal IDs and a single delay. Older deliveries remain in the baseline totals and are excluded from the comparison. Each rule can cancel an unfilled order at a different time, so check the fill and pending counts next to each result.
+
+| Rule | Change from the baseline |
+| --- | --- |
+| Baseline | +15¢ target, −10¢ stop, immediate strike recross |
+| Two 5s closes | Require two consecutive completed five-second closes on the wrong side of strike. Skip partial bars at detection and reset after missing bars. The price stop still applies immediately. |
+| Target +10¢ or +20¢ | Change the target only. All targets are capped at 88¢. |
+| Stop −5¢ or −15¢ | Change the price stop only. |
+| Hold to settlement | Use baseline fills and hold the full size to Kalshi's official binary result. No sale fee applies. |
+
+These comparisons do not change SURGE entry or exit instructions. Open simulations stay pending while waiting for a result. A voided market or an official result still missing after 24 hours leaves unresolved fills unknown.
 
 ## Collecting ML data
 
@@ -192,7 +213,7 @@ The builder samples minutes 1 through 5. Historical checkpoints use the exact ca
 | Command | What you get |
 | --- | --- |
 | `/scan` | Private preview of the four live contracts, rejection reasons and eligible prices. It never reserves a slot or sends an alert. |
-| `/performance` | Private daily or weekly replay with simulated maker fills, exit reasons, fees, net results and entry delays. |
+| `/performance` | Private daily or weekly results for confirmed alerts or silent FLIPs, with simulated maker fills, exit comparisons, fees, net results and entry delays. |
 | `/status` | Channel readiness, spot and book freshness, 60-second range, 30-second change, saved windows, results and snapshot age per coin. |
 | `/dataset` | Private CSV of the last 1–30 days of completed BTC, ETH, SOL and XRP windows, price changes, ranges and settlement results. |
 | `/log` | Record an actual or paper fill. Supply the coin, side, full-contract quantity, and entry price in cents. Add a sale price or settlement outcome to log an already completed position. |

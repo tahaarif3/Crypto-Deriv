@@ -2,7 +2,7 @@ import unittest
 from dataclasses import replace
 from decimal import Decimal as D
 
-from performance.engine import evaluate
+from performance.engine import evaluate, settle
 from performance.models import Event, Plan
 
 
@@ -14,7 +14,8 @@ def event(ts, kind, price, size=4):
 
 
 def run(events, plan=PLAN, now=850, result=None, variant="baseline"):
-    return {r.delay: r for r in evaluate(plan, events, now=now, result=result) if r.variant == variant}
+    rows = evaluate(plan, events, now=now, result=result, experiments=variant != "baseline")
+    return {r.delay: r for r in rows if r.variant == variant}
 
 
 class PaperPerformanceTests(unittest.TestCase):
@@ -94,3 +95,76 @@ class PaperPerformanceTests(unittest.TestCase):
         row = run(events, plan)[0]
         self.assertEqual((row.trigger, row.exited_at, row.exit_cents, row.net),
                          ("target", 306, 88, D(".44")))
+
+    def test_target_liquidity_prior_to_entry_is_not_reused(self):
+        events = [event(301, "buy", 64, 2), event(302, "sell", 49), event(303, "buy", 64, 2)]
+        self.assertEqual(run(events)[0].status, "open")
+
+
+class PaperExperimentsTests(unittest.TestCase):
+    def test_settle_saved_outcomes_without_trade_history(self):
+        events = [event(301, "ask", 49), event(304, "spot", 999)]
+        delayed = run(events, now=305, variant="hold")[0]
+        final = run(events, now=900, result="no", variant="hold")[0]
+        self.assertEqual(settle(PLAN, delayed, "no"), final)
+        self.assertEqual(settle(PLAN, run(events[:1], now=900)[0], "yes"),
+                         run(events[:1], now=900, result="yes")[0])
+        self.assertIs(settle(PLAN, delayed, "void"), delayed)
+        for untouched in (final, run(events)[0], run(events)[10], run(events, now=901)[0]):
+            self.assertIs(settle(PLAN, untouched, "yes"), untouched)
+
+    def test_one_factor_at_a_time_across_four_delays(self):
+        events = [event(311, "sell", 49), event(312, "bid", 59), event(313, "bid", 64),
+                  event(314, "buy", 71)]
+        base = evaluate(PLAN, events, now=320)
+        rows = evaluate(PLAN, iter(events), now=320, experiments=True)
+        names = {"baseline", "two_closes", "target_10", "target_20", "stop_5", "stop_15", "hold"}
+        self.assertEqual(len(base), 4)
+        self.assertEqual(len(rows), 28)
+        self.assertEqual({(r.variant, r.delay) for r in rows}, {(v, d) for v in names for d in (0, 2, 5, 10)})
+        self.assertEqual(base, [r for r in rows if r.variant == "baseline"])
+        for row in rows:
+            expected = {"target_10": (312, 59), "target_20": (314, 69), "hold": (None, None)}
+            self.assertEqual((row.exited_at, row.exit_cents), expected.get(row.variant, (313, 64)))
+        high = replace(PLAN, maker=D(74), mode="SURGE")
+        self.assertEqual(run([event(301, "ask", 74), event(303, "bid", 91)],
+                             high, variant="target_20")[0].exit_cents, 88)
+
+    def test_immediate_price_stops_alongside_delayed_recross(self):
+        events = [event(301, "ask", 49), event(302, "sell", 44), event(303, "bid", 39),
+                  event(304, "sell", 32), event(305, "close", 999)]
+        for variant, stop in (("baseline", 39), ("two_closes", 39), ("stop_5", 44), ("stop_15", 32)):
+            row = run(events, variant=variant)[0]
+            self.assertEqual((row.trigger, row.exit_cents), ("stop", stop))
+
+    def test_two_closes_excludes_partial_missing_and_interrupted_intervals(self):
+        plan = replace(PLAN, sent_at=301)
+        events = [
+            event(302, "ask", 49), event(303, "spot", 999), event(305, "close", 999),
+            event(310, "close", 999), event(315.1, "close", 999), event(320, "close", 999),
+            event(325, "close", 1000), event(330, "close", 999), event(330, "spot", 999),
+            event(335, "close", 998), event(336, "bid", 46),
+        ]
+        self.assertEqual(run(events, plan)[0].trigger_at, 303)
+        partial = run(events, plan, now=334.999, variant="two_closes")[0]
+        self.assertEqual((partial.status, partial.trigger), ("open", None))
+        full = run(reversed(events), plan, variant="two_closes")[0]
+        self.assertEqual((full.trigger, full.trigger_at, full.exited_at), ("recross", 335, 336))
+        tied = [event(301, "ask", 49), event(305, "close", 1000), event(310, "close", 1000)]
+        down = run(tied, replace(PLAN, side="Down"), variant="two_closes")[0]
+        self.assertEqual((down.trigger, down.trigger_at), ("recross", 310))
+        self.assertIsNone(run(tied, variant="two_closes")[0].trigger)
+
+    def test_hold_uses_exact_baseline_entries_and_waits_for_official_result(self):
+        for trigger in (event(304, "spot", 999), event(304, "bid", 65), event(304, "bid", 36)):
+            events = [event(301, "sell", 49), event(303, "ask", 49), trigger, event(312, "sell", 40)]
+            base = run(events)
+            hold = run(events, now=900, result="yes", variant="hold")
+            for delay in (0, 2, 5, 10):
+                self.assertEqual(hold[delay].filled_at, base[delay].filled_at)
+            self.assertEqual((hold[10].status, hold[10].trigger, hold[10].net), ("unfilled", "expired", None))
+            self.assertEqual((hold[0].trigger, hold[0].exited_at, hold[0].fees, hold[0].net),
+                             ("settlement", 900, D(".08"), D("1.96")))
+            self.assertEqual(run(events, now=901, result="no", variant="hold")[0].net, D("-2.04"))
+            self.assertEqual(run(events, now=901, variant="hold")[0].status, "open")
+            self.assertIsNone(run(events, now=899, result="yes", variant="hold")[0].net)

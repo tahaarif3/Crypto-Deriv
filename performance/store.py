@@ -2,7 +2,7 @@
 
 from decimal import Decimal
 
-from performance.models import Plan
+from performance.models import Outcome, Plan
 
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS perf_meta (name TEXT PRIMARY KEY, value REAL NOT NULL)",
@@ -38,9 +38,29 @@ async def setup(db, now):
         for sql in _SCHEMA:
             await conn.execute(sql)
         await conn.execute("INSERT OR IGNORE INTO perf_meta VALUES('started',?)", (now,))
+        await conn.execute("INSERT OR IGNORE INTO perf_meta VALUES('experiments_started',?)", (now,))
         row = await db._one(conn, "SELECT value FROM perf_meta WHERE name='started'")
     await sync_alerts(db)
     return row[0]
+
+
+async def paper_flip(db, signal, observed_at):
+    """Record only the first qualifying FLIP per asset/window, without a Discord slot."""
+    if signal.mode != "FLIP":
+        raise ValueError("Expected a FLIP signal")
+    async with db._transaction(write=True) as conn:
+        async with conn.execute("""
+            INSERT INTO perf_signals
+                (coin,ticker,side,mode,sent_at,window_close,contracts,maker,strike,through)
+            SELECT ?,?,?,'FLIP',?,?,?,?,?,?
+            WHERE NOT EXISTS (
+                SELECT 1 FROM alerts WHERE coin=? AND window_close=? AND mode='FLIP'
+            )
+            ON CONFLICT(coin,window_close,mode) DO NOTHING
+        """, (signal.coin, signal.ticker, signal.side, observed_at, signal.window_close,
+              signal.contracts, str(signal.maker_cents), str(signal.strike), observed_at,
+              signal.coin, signal.window_close)) as cursor:
+            return cursor.rowcount == 1
 
 
 async def sync_alerts(db):
@@ -62,6 +82,7 @@ async def next_job(db, now):
     async with db._transaction() as conn:
         row = await db._one(conn, """
             SELECT s.*,coalesce(s.strike,m.strike_usd) AS floor,
+                   s.sent_at >= (SELECT value FROM perf_meta WHERE name='experiments_started') AS experiments,
                    CASE WHEN m.status='finalized' THEN m.result END AS result, m.status AS market_status
             FROM perf_signals s LEFT JOIN markets m USING(ticker)
             WHERE s.done=0 AND s.due<=? AND s.sent_at<=?
@@ -95,11 +116,26 @@ async def failed(db, row, now):
                            (now + delay, row["id"], row["through"]))
 
 
+async def wait_for_settlement(db, row, now):
+    async with db._transaction(write=True) as conn:
+        await conn.execute("UPDATE perf_signals SET failures=0, due=? WHERE id=? AND through=? AND done=0",
+                           (now + 30, row["id"], row["through"]))
+
+
 def _text(value):
     return str(value) if value is not None else None
 
 
-async def save(db, row, *, now, end, due, quality, done, outcomes, chunk=None):
+async def saved_outcomes(db, signal_id):
+    async with db._transaction() as conn:
+        rows = await conn.execute_fetchall("SELECT * FROM perf_results WHERE signal_id=?", (signal_id,))
+    return [Outcome(r["variant"], r["delay"], r["status"], r["trigger"], r["trigger_at"],
+                    r["filled_at"], r["exited_at"],
+                    *(Decimal(r[k]) if r[k] is not None else None for k in ("exit_cents", "gross", "fees", "net")))
+            for r in rows]
+
+
+async def save(db, row, *, now, end, due, quality, done, outcomes, chunk=None, waiting=False):
     """Publish a whole set of variants plus the corresponding cursor atomically."""
     async with db._transaction(write=True) as conn:
         async with conn.execute("""
@@ -108,9 +144,9 @@ async def save(db, row, *, now, end, due, quality, done, outcomes, chunk=None):
         """, (end, due, quality, int(done), now, row["id"], row["through"])) as cursor:
             if cursor.rowcount != 1:
                 return
-        if chunk and not done:
+        if chunk and not done and not waiting:
             await conn.execute("INSERT INTO perf_chunks VALUES(?,?,?)", (row["id"], end, chunk))
-        if done:
+        if done or waiting:
             await conn.execute("DELETE FROM perf_chunks WHERE signal_id=?", (row["id"],))
         await conn.execute("DELETE FROM perf_results WHERE signal_id=?", (row["id"],))
         await conn.executemany("""
@@ -121,7 +157,8 @@ async def save(db, row, *, now, end, due, quality, done, outcomes, chunk=None):
               for o in outcomes])
 
 
-async def results(db, start, end):
+async def results(db, start, end, *, scope=None, delay=None):
+    """Limit weekly reads to one scope and the scenarios used in the report."""
     async with db._transaction() as conn:
         rows = await conn.execute_fetchall("""
             SELECT s.id,s.alert_id,s.coin,s.ticker,s.side,s.mode,s.sent_at,s.window_close,s.contracts,
@@ -130,6 +167,10 @@ async def results(db, start, end):
                    CASE WHEN m.status='finalized' THEN m.result END AS settlement
             FROM perf_signals s LEFT JOIN perf_results r ON s.id=r.signal_id
             LEFT JOIN markets m ON s.ticker=m.ticker
-            WHERE s.sent_at>=? AND s.sent_at<? ORDER BY s.sent_at,r.variant,r.delay
-        """, (start, end))
+            WHERE s.sent_at>=? AND s.sent_at<?
+              AND (? IS NULL OR (?='alerts' AND s.alert_id IS NOT NULL)
+                   OR (?='paper' AND s.alert_id IS NULL AND s.mode='FLIP'))
+              AND (? IS NULL OR r.variant IS NULL OR r.variant='baseline' OR r.delay=?)
+            ORDER BY s.sent_at,r.variant,r.delay
+        """, (start, end, scope, scope, scope, delay, delay))
     return [dict(row) for row in rows]

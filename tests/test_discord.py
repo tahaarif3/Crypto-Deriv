@@ -20,18 +20,22 @@ from config import Config, Strategy
 from delivery import destination
 from market import Book, Market, Spot, Snapshot
 from ml.collect import live_rows
+from performance import store
+from strategies import scalp
 
 
-def live_snapshot(now, *coins):
+def live_snapshot(now, *coins, flip=False):
     markets, spots, samples = {}, {}, {}
     for coin in coins:
         spread = 2 if coin == "BTC" else 1
+        ask = 50 if flip else 65
+        prices = [999] * 11 + [1001, 1002] if flip else [1000] * 9 + [1000.5, 1001, 1001.5, 1002]
         markets[coin] = Market(coin, f"KX{coin}15M-T", D(1000), now - timedelta(minutes=5),
                                now + timedelta(minutes=10), D(0),
-                               Book(D(50 - spread), D(50), D(1000), D(1000)), book_time=now)
+                               Book(D(ask - spread), D(100 - ask), D(1000), D(1000)), book_time=now)
         spots[coin] = Spot(D(1002), now)
         samples[coin] = tuple(Spot(D(x), now - timedelta(seconds=63 - i * 5))
-                              for i, x in enumerate([999] * 11 + [1001, 1002]))
+                              for i, x in enumerate(prices))
     return Snapshot(markets, spots, {}, now, samples, dict.fromkeys(coins, D(10)),
                     {coin: D(x) for coin, x in zip(coins, (1, 2, 4, 3))})
 
@@ -83,14 +87,14 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
 
         self.channel.send.side_effect = send_message
         preview = await self.bot.scalp.scan_embed()
-        self.assertIn("FLIP qualified", preview.fields[1].value)
+        self.assertIn("SURGE qualified", preview.fields[1].value)
         await self.bot.scalp.process()
         await self.bot.scalp.process()
         self.channel.send.assert_awaited_once()
         args, kwargs = self.channel.send.call_args
         self.assertEqual(args, ("<@2>",))
         embed = kwargs["embed"]
-        self.assertIn("[FLIP] ETH Yes", embed.title)
+        self.assertIn("[SURGE] ETH Yes", embed.title)
         self.assertEqual((await self.bot.db.alert_for_message(982))["sent_at"], self.now.timestamp())
         self.assertTrue(kwargs["view"].is_finished())
         self.assertIn("suppressed", (await self.bot.scalp.scan_embed()).fields[1].value)
@@ -113,13 +117,51 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
         modal = call.response.send_modal.await_args.args[0]
         self.assertEqual(modal.ticker.default, "KXETH15M-T")
         self.assertEqual(modal.side.default, "Up")
-        self.assertEqual(modal.size.default, "4")
-        self.assertEqual(modal.price.default, "49")
+        self.assertEqual(modal.size.default, "3")
+        self.assertEqual(modal.price.default, "64")
         await modal.on_submit(call)
-        self.assertEqual((await replacement.db.history())[0]["remaining"], 4)
+        self.assertEqual((await replacement.db.history())[0]["remaining"], 3)
         await restored.skip.callback(call)
         self.assertIn("already", call.followup.send.await_args.args[0])
         self.assertFalse(await restored.interaction_check(interaction(9)))
+
+    async def test_paper_flip_has_no_discord_post_or_alert_slot_and_surge_still_sends(self):
+        await self.bot.performance.setup()
+        now = self.now.timestamp()
+        snap = live_snapshot(self.now, "ETH", flip=True)
+        self.bot.scanner.snapshot.return_value = snap
+        signal = scalp.assess(snap, "ETH", self.now).signal
+        self.assertIn("Paper-only", (await self.bot.scalp.scan_embed()).fields[1].value)
+        self.assertEqual(await store.results(self.bot.db, now - 1, now + 1), [])
+        await self.bot.scalp.process()
+        await self.bot.scalp.process()
+        self.assertIsNone(self.bot.scalp._current(signal, 1))
+        await self.bot.scalp.send(signal, 1)
+        self.channel.send.assert_not_awaited()
+        self.assertTrue(await self.bot.db.scalp_allowed("ETH", signal.window_close))
+        paper, = await store.results(self.bot.db, now - 1, now + 1)
+        self.assertEqual((paper["mode"], paper["alert_id"], paper["maker"]), ("FLIP", None, "49"))
+        self.bot.scanner.snapshot.return_value = self.snapshot
+        await self.bot.scalp.process()
+        self.channel.send.assert_awaited_once()
+        await store.sync_alerts(self.bot.db)
+        rows = await store.results(self.bot.db, now - 1, now + 1)
+        self.assertEqual({(r["mode"], bool(r["alert_id"])) for r in rows}, {("FLIP", False), ("SURGE", True)})
+
+    async def test_paused_collects_flips_and_preserves_legacy_flip(self):
+        await self.bot.performance.setup()
+        now = self.now.timestamp()
+        await self.bot.tree.get_command("config").callback(interaction(), alerts_enabled=False)
+        snap = live_snapshot(self.now, "BTC", "ETH", "SOL", "XRP", flip=True)
+        self.bot.scanner.snapshot.return_value = snap
+        aid = await self.bot.db.reserve_scalp("ETH", int(now + 600), "Up", "KXETH15M-T", 4, 49, "FLIP", now=now)
+        await self.bot.scalp.process()
+        await self.bot.db.mark_sent(aid, 481, now=now)
+        await store.sync_alerts(self.bot.db)
+        rows = await store.results(self.bot.db, now - 1, now + 1)
+        self.assertEqual({r["coin"]: r["alert_id"] for r in rows},
+                         {"ETH": aid, "BTC": None, "SOL": None, "XRP": None})
+        self.channel.send.assert_not_awaited()
 
     async def test_definitive_delivery_failure(self):
         self.channel.send.side_effect = discord.HTTPException(SimpleNamespace(status=403, reason="Forbidden"), "")

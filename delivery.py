@@ -8,6 +8,7 @@ import discord
 
 from alerts import number, post_alert, timer_text
 from market import COINS
+from performance import store
 from strategies import scalp
 
 LOG = logging.getLogger("crypto_scanner.delivery")
@@ -65,11 +66,12 @@ class ScalpDelivery:
 
     def status(self):
         if not self.client.strategy.alerts_enabled:
-            return "Automatic alerts paused."
+            return "SURGE alerts paused. FLIP is paper-only."
         channel = destination(self.client)
         if channel is None:
-            return "Waiting for a unique #15min-scalp channel with View Channel, Send Messages and Embed Links."
-        return f"Automatic alerts enabled in <#{channel}>."
+            return ("Waiting for a unique #15min-scalp channel with View Channel, Send Messages and Embed Links. "
+                    "FLIP is paper-only.")
+        return f"Automatic alerts enabled in <#{channel}> for SURGE only. FLIP is paper-only."
 
     async def scan_embed(self):
         now = _now()
@@ -89,7 +91,9 @@ class ScalpDelivery:
             lines.append(result.reason)
             sig = result.signal
             if sig:
-                if await self.client.db.scalp_allowed(coin, sig.window_close):
+                if sig.mode == "FLIP":
+                    lines.append("Paper-only · see /performance scope:paper.")
+                elif await self.client.db.scalp_allowed(coin, sig.window_close):
                     lines.append(f"Maker {number(sig.maker_cents)}¢ · target {number(sig.target_cents)}¢ · "
                                  f"stop {number(sig.stop_cents)}¢")
                 else:
@@ -114,7 +118,7 @@ class ScalpDelivery:
             LOG.info("%s", route)
             self.last_route = route
         channel = destination(self.client)
-        if not self.client.strategy.alerts_enabled or not self.client.is_ready():
+        if not self.client.is_ready():
             return
         now = _now()
         snapshot = self.client.scanner.snapshot(now)
@@ -122,11 +126,15 @@ class ScalpDelivery:
         for coin in COINS:
             try:
                 result = scalp.assess(snapshot, coin, now, self.client.strategy.max_risk_usd)
-                if result.signal:
-                    signals.append(result.signal)
+                signal = result.signal
+                if signal and signal.mode == "FLIP":
+                    if await store.paper_flip(self.client.db, signal, now.timestamp()):
+                        LOG.info("Recorded paper FLIP %s %s", signal.ticker, signal.side)
+                elif signal and signal.mode == "SURGE":
+                    signals.append(signal)
             except Exception:
                 LOG.exception("Could not assess %s", coin)
-        if channel is None:
+        if channel is None or not self.client.strategy.alerts_enabled:
             return
         for signal in sorted(signals, key=scalp.rank_key, reverse=True):
             try:
@@ -137,7 +145,8 @@ class ScalpDelivery:
     def _current(self, proposed, channel):
         now = _now()
         client = self.client
-        if (not client.is_ready() or not client.strategy.alerts_enabled or now >= proposed.valid_until
+        if (proposed.mode != "SURGE" or not client.is_ready() or not client.strategy.alerts_enabled
+                or now >= proposed.valid_until
                 or destination(client) != channel):
             return None
         latest = scalp.assess(client.scanner.snapshot(now), proposed.coin, now, client.strategy.max_risk_usd).signal
@@ -149,6 +158,8 @@ class ScalpDelivery:
         return None
 
     async def send(self, proposed, channel):
+        if proposed.mode != "SURGE":
+            return
         db = self.client.db
         alert_id = await db.reserve_scalp(
             proposed.coin, proposed.window_close, proposed.side, proposed.ticker,

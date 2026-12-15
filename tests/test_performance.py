@@ -94,6 +94,60 @@ class TrackingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({r["status"] for r in await self.rows()}, {"unknown"})
         self.assertIsNone(await store.next_job(self.db, CLOSE+50))
 
+    async def test_experiments_are_prospective_and_restart_does_not_move_start(self):
+        await self.confirmed("ETH", when=T-61)
+        await self.confirmed()
+        await self.tracker.setup()
+        self.recorder.history.return_value = [], False
+        self.source.fetch.return_value = [Event(T+1, "sell", D(61), D(3)), Event(T+2, "buy", D(83), D(3))]
+        for _ in range(2):
+            job = await store.next_job(self.db, T+26)
+            self.assertEqual(bool(job["experiments"]), job["coin"] == "BTC")
+            await self.tracker.step(job, self.source, T+26)
+        rows = await store.results(self.db, T-100, CLOSE+1)
+        self.assertEqual(len([r for r in rows if r["coin"] == "BTC"]), 28)
+        self.assertEqual(len([r for r in rows if r["coin"] == "ETH"]), 4)
+        self.assertEqual({r["variant"] for r in rows if r["coin"] == "ETH"}, {"baseline"})
+
+    async def test_hold_waits_across_restart_without_more_trades_or_guessed_settlement(self):
+        await self.confirmed()
+        self.source.fetch.return_value = [Event(T+1, "sell", D(61), D(3)), Event(T+3, "buy", D(83), D(3))]
+        job = await store.next_job(self.db, T+30)
+        await self.tracker.step(job, self.source, T+30)
+        self.assertIsNone(await store.next_job(self.db, CLOSE-1))
+        rows = await self.rows()
+        self.assertEqual(len(rows), 28)
+        self.assertEqual(await store.results(self.db, T-1, CLOSE+1, scope="paper"), [])
+        display = await store.results(self.db, T-1, CLOSE+1, scope="alerts", delay=5)
+        self.assertEqual(len(display), 10)
+        self.assertTrue(all(r["variant"] == "baseline" or r["delay"] == 5 for r in display))
+        open_hold, = [r for r in rows if r["status"] == "open"]
+        self.assertEqual((open_hold["variant"], open_hold["delay"]), ("hold", 0))
+        async with self.db._transaction() as conn:
+            self.assertEqual((await self.db._one(conn, "SELECT COUNT(*) FROM perf_chunks"))[0], 0)
+        await self.db.close()
+        await self.db.open()
+        await self.tracker.setup()
+        job = await store.next_job(self.db, CLOSE+20)
+        await self.tracker.step(job, self.source, CLOSE+20)
+        self.assertEqual(rows, await self.rows())
+        api = SimpleNamespace(get=AsyncMock(return_value={"market": dict(
+            ticker="KXBTC15M-T", status="finalized", result="no", floor_strike=100.05,
+            open_time=datetime.fromtimestamp(CLOSE-900, ET).isoformat(),
+            close_time=datetime.fromtimestamp(CLOSE, ET).isoformat())}))
+        job = await store.next_job(self.db, CLOSE+55)
+        await self.tracker._check_result(job, api, CLOSE+55)
+        await self.tracker.step(job, self.source, CLOSE+55)
+        self.source.fetch.assert_awaited_once()
+        self.recorder.history.assert_awaited_once()
+        self.assertIsNone(await store.next_job(self.db, CLOSE+150))
+        settled = await self.rows()
+        self.assertEqual({r["settlement"] for r in settled}, {"no"})
+        hold, = [r for r in settled if r["variant"] == "hold" and r["delay"] == 0]
+        self.assertEqual((hold["status"], hold["trigger"], D(hold["net"])), ("closed", "settlement", D("-1.92")))
+        self.assertEqual([r["net"] for r in rows if r["variant"] != "hold"],
+                         [r["net"] for r in settled if r["variant"] != "hold"])
+
     async def test_archive_replays_real_trades_and_intra_sample_exit(self):
         await self.confirmed()
         self.tracker.started = T+1

@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     mode TEXT CHECK(mode IN ('FLIP', 'SURGE')),
     state TEXT NOT NULL CHECK(state IN ('reserved', 'ambiguous', 'sent')),
     sent_at REAL,
+    signal_strike TEXT,
     UNIQUE(coin, window_close, side)
 );
 CREATE TABLE IF NOT EXISTS trades (
@@ -278,6 +279,8 @@ class Database:
                 await conn.execute("BEGIN IMMEDIATE")
                 await _upgrade_dataset(conn)
                 columns = {row["name"] for row in await conn.execute_fetchall("PRAGMA table_info(alerts)")}
+                if "signal_strike" not in columns:
+                    await conn.execute("ALTER TABLE alerts ADD COLUMN signal_strike TEXT")
                 if "mode" not in columns:
                     await conn.execute("ALTER TABLE alerts ADD COLUMN mode TEXT CHECK(mode IN ('FLIP','SURGE'))")
                     await conn.execute("ALTER TABLE alerts ADD COLUMN state TEXT NOT NULL DEFAULT 'ambiguous' "
@@ -538,7 +541,7 @@ class Database:
             return await self._scalp_allowed(conn, coin, window_close, time.time() if now is None else now)
 
     async def reserve_scalp(self, coin: str, window_close: int, side: str, ticker: str, contracts: int,
-                            entry_cents, mode: str, *, now: float | None = None) -> int | None:
+                            entry_cents, mode: str, *, strike=None, now: float | None = None) -> int | None:
         coin, side = _coin_side(coin, side)
         mode, ticker = mode.strip().upper(), ticker.strip().upper()
         if mode not in {"FLIP", "SURGE"} or not ticker:
@@ -549,9 +552,10 @@ class Database:
             if not await self._scalp_allowed(conn, coin, window_close, when):
                 return None
             async with conn.execute(
-                "INSERT INTO alerts(coin,window_close,side,ticker,contracts,entry_ticks,created_at,mode,state) "
-                "VALUES(?,?,?,?,?,?,?,?,'reserved')",
-                (coin, window_close, side, ticker, size, int(100 * price), when, mode),
+                "INSERT INTO alerts(coin,window_close,side,ticker,contracts,entry_ticks,created_at,mode,state,signal_strike) "
+                "VALUES(?,?,?,?,?,?,?,?,'reserved',?)",
+                (coin, window_close, side, ticker, size, int(100 * price), when, mode,
+                 str(strike) if strike is not None else None),
             ) as cursor:
                 return cursor.lastrowid
 

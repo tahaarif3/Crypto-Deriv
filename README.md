@@ -75,6 +75,18 @@ For upgrades, replace the prior channel variables with the new route and restart
 
 On Windows, run `.\.venv\Scripts\python.exe bot.py`. After command sync, open `/status` in Discord and then `/scan`. `/scan` gives a decision and reasons even when no alert qualifies. A fresh installation starts with an empty journal. Press Ctrl+C to stop the foreground process.
 
+## Automatic paper performance
+
+Use `/performance` for today's confirmed alerts, `period:yesterday` for the prior Eastern calendar day or `period:week` for today plus the preceding six dates. Select a `delay` of 0, 2, 5 or 10 seconds. Set `export:true` for a private CSV of all scenarios, including timestamps and dollar estimates. Every delay replays the same signal independently. Never sum scenarios as separate orders. The existing `/pnl` command remains the manual journal.
+
+The first target, price stop or strike recross is recorded even when a corresponding entry was missed. The profitability denominator is **closed hypothetical fills**. A win has positive net P&L after estimated fees. Unfilled, pending and unknown outcomes are shown separately. A correct settlement prediction is a different metric.
+
+The tracker uses the maker price and contract count at Discord delivery. It looks for a trade through the limit, sufficient accumulated sell volume at it, or an ask with sufficient size at or below it after the delay. Entry expires at the first exit trigger or the mode's remaining-time cutoff. Neither prints nor displayed liquidity prove queue priority or an actual fill. A gap through a resting limit can trigger a stop on the same print.
+
+The baseline uses the published target (+15¢ capped at 88¢), −10¢ stop and immediate strike recross. It models full exits. Targets require a trade through, sufficient buyer volume or a bid covering the order. Stops and recrosses use the next observed executable bids or sell prints including slippage. A missing exit price stays unknown. Open positions at expiry use the official result once available. Entry and sale use the same conservative Kalshi fee allowance as the alert, with no sale fee on settlement.
+
+The background worker reads [public Kalshi trades](https://docs.kalshi.com/api-reference/market/get-trades) with a publication delay and retries incomplete pages. SQLite stores the replay cursor, unfinished trade history and outcomes across restarts. A compact 14-day Coinbase log retains intra-bar strike transitions and real five-second closes. Older alerts can use archived observations or available five-second snapshots. Coverage labels flag estimates and spot gaps. A delay comparison on sampled data cannot reliably distinguish moves between samples. No trading account is connected.
+
 ## Collecting ML data
 
 The bot records BTC, ETH, SOL and XRP independently of alert delivery. Use `/status` to check how many completed windows and official results were saved per coin in the past 24 hours. It also shows how recently the database received a five-second snapshot for each asset, even when alerts are paused.
@@ -180,6 +192,7 @@ The builder samples minutes 1 through 5. Historical checkpoints use the exact ca
 | Command | What you get |
 | --- | --- |
 | `/scan` | Private preview of the four live contracts, rejection reasons and eligible prices. It never reserves a slot or sends an alert. |
+| `/performance` | Private daily or weekly replay with simulated maker fills, exit reasons, fees, net results and entry delays. |
 | `/status` | Channel readiness, spot and book freshness, 60-second range, 30-second change, saved windows, results and snapshot age per coin. |
 | `/dataset` | Private CSV of the last 1–30 days of completed BTC, ETH, SOL and XRP windows, price changes, ranges and settlement results. |
 | `/log` | Record an actual or paper fill. Supply the coin, side, full-contract quantity, and entry price in cents. Add a sale price or settlement outcome to log an already completed position. |

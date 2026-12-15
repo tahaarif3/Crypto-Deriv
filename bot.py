@@ -21,6 +21,9 @@ from market import COINS, DATASET_COINS, ET, MarketScanner
 from ml.collect import sample_live, track_settlements
 from ml.export_windows import WINDOWS_PER_DAY, export_windows, recent_coverage
 from ml.windows import track_windows
+from performance import report
+from performance.spot import SpotRecorder
+from performance.tracker import Tracker
 
 LOG = logging.getLogger("crypto_scanner.discord")
 
@@ -154,14 +157,18 @@ class ScannerBot(discord.Client):
         self.settings_lock = asyncio.Lock()
         self.db = Database(config.database_path)
         self.scanner = MarketScanner(config.kalshi_base_url)
+        self.scanner.recorder = SpotRecorder(self.db)
+        self.performance = Tracker(self.db, self.scanner.recorder, config.kalshi_base_url)
         self.scalp = ScalpDelivery(self, AlertActions)
         self.tree = OwnerTree(self)
         register_commands(self)
+        report.register(self)
         self.workers: list[asyncio.Task] = []
         self.started = datetime.now(UTC)
 
     async def setup_hook(self):
         await self.db.open()
+        await self.performance.setup()
         self.strategy = self.config.strategy.with_saved_settings(await self.db.get_config())
         self.add_view(AlertActions(self))
         await self.tree.sync()
@@ -172,6 +179,8 @@ class ScannerBot(discord.Client):
                 track_settlements(self.db, self.config.kalshi_base_url), name="ml-settlements"))
             self.workers.append(asyncio.create_task(track_windows(self.db), name="spot-windows"))
         self.workers.append(asyncio.create_task(self.scalp.deliver_forever(), name="scalp-delivery"))
+        self.workers.append(asyncio.create_task(self.scanner.recorder.run(), name="paper-spot"))
+        self.workers.append(asyncio.create_task(self.performance.run(), name="performance"))
 
     async def close(self):
         for task in self.workers:

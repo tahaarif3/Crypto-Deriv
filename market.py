@@ -248,6 +248,7 @@ class MarketScanner:
     def __init__(self, base_url: str, *, coins: tuple[str, ...] = COINS):
         self.base_url = base_url.rstrip("/")
         self.coins = coins
+        self.recorder = None  # Optional paper analysis. Only in-memory callbacks run on this feed.
         self._markets: dict[str, Market] = {}
         self._spots: dict[str, Spot] = {}
         self._dataset_spots: dict[str, Spot] = {}
@@ -327,6 +328,11 @@ class MarketScanner:
             samples[-1] = tick
         else:
             samples.append(tick)
+        if self.recorder is not None and trade_id is not None:
+            try:
+                self.recorder.record(coin, tick, trade_id, self._markets.get(coin))
+            except Exception:
+                log.exception("Could not record %s for paper analysis", coin)
         return True
 
     async def _get(self, session: aiohttp.ClientSession, path: str, **params: str) -> dict:
@@ -441,6 +447,11 @@ class MarketScanner:
         try:
             if kind == "heartbeat":
                 self._reported_ids[coin] = max(self._reported_ids.get(coin, 0), int(message["last_trade_id"]))
+                if self.recorder is not None and message.get("time"):
+                    try:
+                        self.recorder.heartbeat(coin, int(message["last_trade_id"]), _timestamp(message["time"]))
+                    except Exception:
+                        log.exception("Could not record %s heartbeat for paper analysis", coin)
                 return
             price, stamp = _number(message["price"]), _timestamp(message["time"])
             if price <= 0:

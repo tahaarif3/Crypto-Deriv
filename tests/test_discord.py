@@ -224,7 +224,8 @@ class DiscordIntegration(unittest.IsolatedAsyncioTestCase):
         windows.assert_called_once_with(self.bot.db)
         self.assertEqual(len(self.bot.persistent_views), 1)
         commands = {cmd.name: cmd.to_dict(self.bot.tree) for cmd in self.bot.tree.get_commands()}
-        self.assertEqual(set(commands), {"scan", "status", "pnl", "config", "summary", "history", "log", "dataset"})
+        self.assertEqual(set(commands), {"scan", "status", "pnl", "config", "summary", "history", "log", "dataset",
+                                         "performance"})
         self.assertTrue(all(len(c["description"]) <= 100 for c in commands.values()))
 
     async def test_dataset_downloads_only_completed_public_windows(self):

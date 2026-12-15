@@ -152,7 +152,7 @@ class ScalpDelivery:
         db = self.client.db
         alert_id = await db.reserve_scalp(
             proposed.coin, proposed.window_close, proposed.side, proposed.ticker,
-            proposed.contracts, proposed.maker_cents, proposed.mode,
+            proposed.contracts, proposed.maker_cents, proposed.mode, strike=proposed.strike,
         )
         if alert_id is None:
             return
